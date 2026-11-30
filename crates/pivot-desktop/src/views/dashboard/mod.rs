@@ -1729,7 +1729,27 @@ fn render_log_item(
             .gap(px(6.5))
             .text_size(px(10.5));
 
-        // 元数据行：客户端 + 实际模型/接口 + Token 与费用
+        // 元数据行：客户端 + 实际模型/接口 + 订阅账号 + Token 与费用
+        let last_account = log
+            .attempts
+            .iter()
+            .rev()
+            .find_map(|a| a.account.as_deref().map(str::trim).filter(|s| !s.is_empty()));
+        let meta_line = match last_account {
+            Some(acc) => format!(
+                "{} · {} · {} · {}",
+                client_type_label(&log.client_type, locale),
+                model_trace,
+                log.path,
+                acc
+            ),
+            None => format!(
+                "{} · {} · {}",
+                client_type_label(&log.client_type, locale),
+                model_trace,
+                log.path
+            ),
+        };
         detail = detail.child(
             div()
                 .flex()
@@ -1738,12 +1758,7 @@ fn render_log_item(
                 .flex_wrap()
                 .gap(px(6.0))
                 .text_color(palette.muted_foreground)
-                .child(format!(
-                    "{} · {} · {}",
-                    client_type_label(&log.client_type, locale),
-                    model_trace,
-                    log.path
-                ))
+                .child(meta_line)
                 .when(tot_tok > 0, |el| {
                     el.child(
                         div()
@@ -1763,6 +1778,21 @@ fn render_log_item(
             let mut chain = div().flex().flex_col().gap(px(3.5));
             for (a_idx, att) in log.attempts.iter().enumerate() {
                 let att_ok = (200..300).contains(&att.status);
+                let attempt_head = match att
+                    .account
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    Some(acc) => format!(
+                        "#{} {} · {} ({})",
+                        a_idx + 1,
+                        att.provider_name,
+                        acc,
+                        att.model
+                    ),
+                    None => format!("#{} {} ({})", a_idx + 1, att.provider_name, att.model),
+                };
                 chain = chain.child(
                     div()
                         .flex()
@@ -1778,12 +1808,7 @@ fn render_log_item(
                                     div()
                                         .text_color(palette.foreground)
                                         .truncate()
-                                        .child(format!(
-                                            "#{} {} ({})",
-                                            a_idx + 1,
-                                            att.provider_name,
-                                            att.model
-                                        )),
+                                        .child(attempt_head),
                                 )
                                 .child(
                                     div()

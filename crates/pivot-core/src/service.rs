@@ -286,6 +286,7 @@ pub async fn test_provider_latency(state: &AppState, id: String) -> Result<i64, 
                     let res = state.http_client
                         .post(&ep)
                         .header("authorization", format!("Bearer {}", acc.access_token))
+                        .header("user-agent", oauth::antigravity_user_agent())
                         .header("content-type", "application/json")
                         .body("{}")
                         .timeout(std::time::Duration::from_secs(5))

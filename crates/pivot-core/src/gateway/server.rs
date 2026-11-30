@@ -1209,6 +1209,7 @@ async fn handle_messages(
         }
 
         let attempt_started = Instant::now();
+        let mut sub_attempts: Vec<LogAttempt> = Vec::new();
         let resp_result = dispatch_anthropic_request(
             &state,
             &req,
@@ -1219,18 +1220,21 @@ async fn handle_messages(
             client_ua,
             &client_type,
             &headers,
+            &mut sub_attempts,
         )
         .await;
 
         match resp_result {
             Ok(result) => {
                 let latency_ms = start_time.elapsed().as_millis() as i64;
-                attempts.push(attempt(
+                record_candidate_attempts(
+                    &mut attempts,
+                    sub_attempts,
                     cand,
                     StatusCode::OK,
                     None,
                     attempt_started.elapsed().as_millis() as i64,
-                ));
+                );
                 state.stats.active_requests.fetch_sub(1, Ordering::Relaxed);
                 state
                     .stats
@@ -1268,12 +1272,14 @@ async fn handle_messages(
                 return result.response;
             }
             Err((status, err_msg)) => {
-                attempts.push(attempt(
+                record_candidate_attempts(
+                    &mut attempts,
+                    sub_attempts,
                     cand,
                     status,
                     Some(summarize_error(&err_msg)),
                     attempt_started.elapsed().as_millis() as i64,
-                ));
+                );
                 last_error = err_msg;
                 last_status = status;
                 // If 4xx client errors (except 429), don't fallback
@@ -1413,6 +1419,7 @@ async fn handle_messages_count_tokens(
             let payload =
                 build_gemini_count_tokens_payload(&gemini_val, &cand.target_model, is_subscription_pool);
 
+            let mut ignored_attempts = Vec::new();
             let upstream_count = match send_gemini_upstream_request(
                 &state,
                 cand,
@@ -1426,6 +1433,7 @@ async fn handle_messages_count_tokens(
                 session_hint.as_deref(),
                 &req_id,
                 effective_key,
+                &mut ignored_attempts,
             )
             .await
             {
@@ -1542,6 +1550,7 @@ async fn send_gemini_upstream_request(
     session_hint: Option<&str>,
     req_id: &str,
     fallback_api_key: Option<&str>,
+    sub_attempts: &mut Vec<LogAttempt>,
 ) -> Result<reqwest::Response, (StatusCode, String)> {
     let client = &state.http_client;
     let base = cand.provider.base_url.trim_end_matches('/');
@@ -1598,7 +1607,6 @@ async fn send_gemini_upstream_request(
         let mut builder = client
             .post(&endpoint)
             .timeout(timeout)
-            .header("user-agent", forward_ua)
             .header("content-type", "application/json");
         builder = apply_upstream_headers(builder, &cand.provider, headers, session_hint, req_id);
         builder
@@ -1627,11 +1635,23 @@ async fn send_gemini_upstream_request(
             }
         };
 
+        let acc_started = Instant::now();
+        let acc_label = subscription_account_label(&account);
+
         let mut res = match send_with_token(&account.access_token).await {
             Ok(r) => r,
             Err(e) => {
                 let is_req_timeout = e.is_timeout() && !e.is_connect();
                 let (err_status, err_msg) = map_upstream_request_error(&e, timeout);
+                if !is_count_tokens {
+                    sub_attempts.push(attempt_with_account(
+                        cand,
+                        err_status,
+                        Some(summarize_error(&err_msg)),
+                        acc_started.elapsed().as_millis() as i64,
+                        Some(acc_label),
+                    ));
+                }
                 if !is_req_timeout && attempt_idx + 1 < MAX_ACCOUNT_ATTEMPTS {
                     crate::oauth::mark_account_cooldown(&state.db, &account.id, 30);
                     excluded_accounts.push(account.id.clone());
@@ -1670,12 +1690,19 @@ async fn send_gemini_upstream_request(
                             account.id,
                             err_msg
                         );
+                        let retry_msg = format!("Upstream retry network error: {}", err_msg);
+                        if !is_count_tokens {
+                            sub_attempts.push(attempt_with_account(
+                                cand,
+                                StatusCode::BAD_GATEWAY,
+                                Some(summarize_error(&retry_msg)),
+                                acc_started.elapsed().as_millis() as i64,
+                                Some(acc_label),
+                            ));
+                        }
                         crate::oauth::mark_account_cooldown(&state.db, &account.id, 30);
                         excluded_accounts.push(account.id.clone());
-                        last_upstream_err = Some((
-                            StatusCode::BAD_GATEWAY,
-                            format!("Upstream retry network error: {}", err_msg),
-                        ));
+                        last_upstream_err = Some((StatusCode::BAD_GATEWAY, retry_msg));
                         continue;
                     }
                 },
@@ -1685,6 +1712,15 @@ async fn send_gemini_upstream_request(
                         account.id,
                         refresh_err
                     );
+                    if !is_count_tokens {
+                        sub_attempts.push(attempt_with_account(
+                            cand,
+                            StatusCode::UNAUTHORIZED,
+                            Some(summarize_error(&refresh_err)),
+                            acc_started.elapsed().as_millis() as i64,
+                            Some(acc_label),
+                        ));
+                    }
                     if !crate::oauth::is_token_revoked_or_invalid(&refresh_err) {
                         crate::oauth::mark_account_cooldown(&state.db, &account.id, 30);
                     }
@@ -1697,12 +1733,31 @@ async fn send_gemini_upstream_request(
 
         if res.status().is_success() {
             crate::oauth::clear_account_model_soft_backoff(&account.id, &cand.target_model);
+            if !is_count_tokens {
+                sub_attempts.push(attempt_with_account(
+                    cand,
+                    StatusCode::OK,
+                    None,
+                    acc_started.elapsed().as_millis() as i64,
+                    Some(acc_label),
+                ));
+            }
             return Ok(res);
         }
 
         let status_code = res.status();
         let status = StatusCode::from_u16(status_code.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
         let text = res.text().await.unwrap_or_default();
+
+        if !is_count_tokens {
+            sub_attempts.push(attempt_with_account(
+                cand,
+                status,
+                Some(summarize_error(&text)),
+                acc_started.elapsed().as_millis() as i64,
+                Some(acc_label),
+            ));
+        }
 
         if status == StatusCode::UNAUTHORIZED {
             let _ = state.db.set_account_auth_invalid(&account.id, true);
@@ -1772,6 +1827,7 @@ async fn send_gemini_upstream_request(
     }))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn dispatch_anthropic_request(
     state: &GatewayState,
     req: &AnthropicMessageRequest,
@@ -1782,6 +1838,7 @@ async fn dispatch_anthropic_request(
     client_ua: Option<&str>,
     client_type: &str,
     headers: &HeaderMap,
+    sub_attempts: &mut Vec<LogAttempt>,
 ) -> Result<DispatchResult, (StatusCode, String)> {
     let client = &state.http_client;
     let estimated_prompt = estimate_anthropic_req_prompt_tokens(req);
@@ -2137,8 +2194,16 @@ async fn dispatch_anthropic_request(
             let mut openai_req =
                 anthropic_to_openai::convert_anthropic_req_to_openai(req, &cand.target_model);
             normalize_openai_req_for_upstream(&mut openai_req);
-            let dispatch_res =
-                dispatch_chatgpt_request(state, &openai_req, cand, req_id, is_stream, false).await?;
+            let dispatch_res = dispatch_chatgpt_request(
+                state,
+                &openai_req,
+                cand,
+                req_id,
+                is_stream,
+                false,
+                sub_attempts,
+            )
+            .await?;
             if is_stream {
                 let stream_id = format!("chatgpt_sub_{}", req_id.replace('-', ""));
                 let req_id_str = req_id.to_string();
@@ -2304,6 +2369,7 @@ async fn dispatch_anthropic_request(
                 session_hint.as_deref(),
                 req_id,
                 cand.api_key.as_deref(),
+                sub_attempts,
             )
             .await?;
 
@@ -2533,6 +2599,7 @@ async fn handle_chat_completions(
         }
 
         let attempt_started = Instant::now();
+        let mut sub_attempts: Vec<LogAttempt> = Vec::new();
         let resp_result = dispatch_openai_request(
             &state,
             &req,
@@ -2543,18 +2610,21 @@ async fn handle_chat_completions(
             client_ua,
             &client_type,
             &headers,
+            &mut sub_attempts,
         )
         .await;
 
         match resp_result {
             Ok(result) => {
                 let latency_ms = start_time.elapsed().as_millis() as i64;
-                attempts.push(attempt(
+                record_candidate_attempts(
+                    &mut attempts,
+                    sub_attempts,
                     cand,
                     StatusCode::OK,
                     None,
                     attempt_started.elapsed().as_millis() as i64,
-                ));
+                );
                 state.stats.active_requests.fetch_sub(1, Ordering::Relaxed);
                 state
                     .stats
@@ -2591,12 +2661,14 @@ async fn handle_chat_completions(
                 return result.response;
             }
             Err((status, err_msg)) => {
-                attempts.push(attempt(
+                record_candidate_attempts(
+                    &mut attempts,
+                    sub_attempts,
                     cand,
                     status,
                     Some(summarize_error(&err_msg)),
                     attempt_started.elapsed().as_millis() as i64,
-                ));
+                );
                 last_error = err_msg;
                 last_status = status;
                 if status == StatusCode::BAD_REQUEST || status == StatusCode::UNAUTHORIZED {
@@ -2767,6 +2839,7 @@ async fn handle_responses(
         }
 
         let attempt_started = Instant::now();
+        let mut sub_attempts: Vec<LogAttempt> = Vec::new();
         match dispatch_openai_request(
             &state,
             &req,
@@ -2777,16 +2850,19 @@ async fn handle_responses(
             client_ua,
             &client_type,
             &headers,
+            &mut sub_attempts,
         )
         .await
         {
             Ok(result) => {
-                attempts.push(attempt(
+                record_candidate_attempts(
+                    &mut attempts,
+                    sub_attempts,
                     cand,
                     StatusCode::OK,
                     None,
                     attempt_started.elapsed().as_millis() as i64,
-                ));
+                );
                 let latency_ms = start_time.elapsed().as_millis() as i64;
                 state.stats.active_requests.fetch_sub(1, Ordering::Relaxed);
                 state
@@ -2885,12 +2961,14 @@ async fn handle_responses(
                 }
             }
             Err((status, err_msg)) => {
-                attempts.push(attempt(
+                record_candidate_attempts(
+                    &mut attempts,
+                    sub_attempts,
                     cand,
                     status,
                     Some(summarize_error(&err_msg)),
                     attempt_started.elapsed().as_millis() as i64,
-                ));
+                );
                 last_error = err_msg;
                 last_status = status;
                 if status == StatusCode::BAD_REQUEST || status == StatusCode::UNAUTHORIZED {
@@ -2947,6 +3025,7 @@ async fn dispatch_chatgpt_request(
     req_id: &str,
     is_stream: bool,
     finalize_log: bool,
+    sub_attempts: &mut Vec<LogAttempt>,
 ) -> Result<DispatchResult, (StatusCode, String)> {
     let client = &state.http_client;
     let estimated_prompt = estimate_openai_req_prompt_tokens(req);
@@ -2992,11 +3071,21 @@ async fn dispatch_chatgpt_request(
             }
         };
 
+        let acc_started = Instant::now();
+        let acc_label = subscription_account_label(&account);
+
         let mut res = match send_with_token(&account.access_token).await {
             Ok(r) => r,
             Err(e) => {
                 let is_req_timeout = e.is_timeout() && !e.is_connect();
                 let (err_status, err_msg) = map_upstream_request_error(&e, timeout);
+                sub_attempts.push(attempt_with_account(
+                    cand,
+                    err_status,
+                    Some(summarize_error(&err_msg)),
+                    acc_started.elapsed().as_millis() as i64,
+                    Some(acc_label),
+                ));
                 if !is_req_timeout && attempt_idx + 1 < MAX_ACCOUNT_ATTEMPTS {
                     crate::oauth::mark_account_cooldown(&state.db, &account.id, 30);
                     excluded_accounts.push(account.id.clone());
@@ -3035,12 +3124,17 @@ async fn dispatch_chatgpt_request(
                             account.id,
                             err_msg
                         );
+                        let retry_msg = format!("Upstream retry network error: {}", err_msg);
+                        sub_attempts.push(attempt_with_account(
+                            cand,
+                            StatusCode::BAD_GATEWAY,
+                            Some(summarize_error(&retry_msg)),
+                            acc_started.elapsed().as_millis() as i64,
+                            Some(acc_label),
+                        ));
                         crate::oauth::mark_account_cooldown(&state.db, &account.id, 30);
                         excluded_accounts.push(account.id.clone());
-                        last_upstream_err = Some((
-                            StatusCode::BAD_GATEWAY,
-                            format!("Upstream retry network error: {}", err_msg),
-                        ));
+                        last_upstream_err = Some((StatusCode::BAD_GATEWAY, retry_msg));
                         continue;
                     }
                 },
@@ -3050,6 +3144,13 @@ async fn dispatch_chatgpt_request(
                         account.id,
                         refresh_err
                     );
+                    sub_attempts.push(attempt_with_account(
+                        cand,
+                        StatusCode::UNAUTHORIZED,
+                        Some(summarize_error(&refresh_err)),
+                        acc_started.elapsed().as_millis() as i64,
+                        Some(acc_label),
+                    ));
                     if !crate::oauth::is_token_revoked_or_invalid(&refresh_err) {
                         crate::oauth::mark_account_cooldown(&state.db, &account.id, 30);
                     }
@@ -3062,12 +3163,27 @@ async fn dispatch_chatgpt_request(
 
         if res.status().is_success() {
             crate::oauth::clear_account_model_soft_backoff(&account.id, &cand.target_model);
+            sub_attempts.push(attempt_with_account(
+                cand,
+                StatusCode::OK,
+                None,
+                acc_started.elapsed().as_millis() as i64,
+                Some(acc_label),
+            ));
             res_opt = Some(res);
             break;
         }
 
         let status = StatusCode::from_u16(res.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
         let text = res.text().await.unwrap_or_default();
+
+        sub_attempts.push(attempt_with_account(
+            cand,
+            status,
+            Some(summarize_error(&text)),
+            acc_started.elapsed().as_millis() as i64,
+            Some(acc_label),
+        ));
 
         if status == StatusCode::UNAUTHORIZED {
             let _ = state.db.set_account_auth_invalid(&account.id, true);
@@ -3784,6 +3900,7 @@ async fn dispatch_chatgpt_image_json(
     endpoint_suffix: &str,
     payload: &Value,
     estimated_prompt: u32,
+    sub_attempts: &mut Vec<LogAttempt>,
 ) -> Result<DispatchResult, (StatusCode, String)> {
     let client = &state.http_client;
     let timeout = resolve_dispatch_timeout(cand, estimated_prompt);
@@ -3825,11 +3942,21 @@ async fn dispatch_chatgpt_image_json(
             }
         };
 
+        let acc_started = Instant::now();
+        let acc_label = subscription_account_label(&account);
+
         let mut res = match send_with_token(&account.access_token).await {
             Ok(r) => r,
             Err(e) => {
                 let is_req_timeout = e.is_timeout() && !e.is_connect();
                 let (err_status, err_msg) = map_upstream_request_error(&e, timeout);
+                sub_attempts.push(attempt_with_account(
+                    cand,
+                    err_status,
+                    Some(summarize_error(&err_msg)),
+                    acc_started.elapsed().as_millis() as i64,
+                    Some(acc_label),
+                ));
                 if !is_req_timeout && attempt_idx + 1 < MAX_ACCOUNT_ATTEMPTS {
                     crate::oauth::mark_account_cooldown(&state.db, &account.id, 30);
                     excluded_accounts.push(account.id.clone());
@@ -3858,16 +3985,28 @@ async fn dispatch_chatgpt_image_json(
                     }
                     Err(retry_err) => {
                         let (_, err_msg) = map_upstream_request_error(&retry_err, timeout);
+                        let retry_msg = format!("Upstream retry network error: {}", err_msg);
+                        sub_attempts.push(attempt_with_account(
+                            cand,
+                            StatusCode::BAD_GATEWAY,
+                            Some(summarize_error(&retry_msg)),
+                            acc_started.elapsed().as_millis() as i64,
+                            Some(acc_label),
+                        ));
                         crate::oauth::mark_account_cooldown(&state.db, &account.id, 30);
                         excluded_accounts.push(account.id.clone());
-                        last_upstream_err = Some((
-                            StatusCode::BAD_GATEWAY,
-                            format!("Upstream retry network error: {}", err_msg),
-                        ));
+                        last_upstream_err = Some((StatusCode::BAD_GATEWAY, retry_msg));
                         continue;
                     }
                 },
                 Err(refresh_err) => {
+                    sub_attempts.push(attempt_with_account(
+                        cand,
+                        StatusCode::UNAUTHORIZED,
+                        Some(summarize_error(&refresh_err)),
+                        acc_started.elapsed().as_millis() as i64,
+                        Some(acc_label),
+                    ));
                     if !crate::oauth::is_token_revoked_or_invalid(&refresh_err) {
                         crate::oauth::mark_account_cooldown(&state.db, &account.id, 30);
                     }
@@ -3880,12 +4019,27 @@ async fn dispatch_chatgpt_image_json(
 
         if res.status().is_success() {
             crate::oauth::clear_account_model_soft_backoff(&account.id, &cand.target_model);
+            sub_attempts.push(attempt_with_account(
+                cand,
+                StatusCode::OK,
+                None,
+                acc_started.elapsed().as_millis() as i64,
+                Some(acc_label),
+            ));
             res_opt = Some(res);
             break;
         }
 
         let status = StatusCode::from_u16(res.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
         let text = res.text().await.unwrap_or_default();
+
+        sub_attempts.push(attempt_with_account(
+            cand,
+            status,
+            Some(summarize_error(&text)),
+            acc_started.elapsed().as_millis() as i64,
+            Some(acc_label),
+        ));
 
         if status == StatusCode::UNAUTHORIZED {
             let _ = state.db.set_account_auth_invalid(&account.id, true);
@@ -3985,6 +4139,7 @@ async fn dispatch_image_candidate(
     client_ua: Option<&str>,
     client_type: &str,
     headers: &HeaderMap,
+    sub_attempts: &mut Vec<LogAttempt>,
 ) -> Result<DispatchResult, (StatusCode, String)> {
     match cand.provider.protocol.as_str() {
         "chatgpt" => {
@@ -4014,6 +4169,7 @@ async fn dispatch_image_candidate(
                 endpoint_suffix,
                 &chatgpt_body,
                 estimated_prompt,
+                sub_attempts,
             )
             .await
         }
@@ -4187,6 +4343,7 @@ async fn execute_image_endpoint(
         }
 
         let attempt_started = Instant::now();
+        let mut sub_attempts: Vec<LogAttempt> = Vec::new();
         match dispatch_image_candidate(
             &state,
             cand,
@@ -4199,17 +4356,20 @@ async fn execute_image_endpoint(
             client_ua,
             &client_type,
             &headers,
+            &mut sub_attempts,
         )
         .await
         {
             Ok(result) => {
                 let latency_ms = start_time.elapsed().as_millis() as i64;
-                attempts.push(attempt(
+                record_candidate_attempts(
+                    &mut attempts,
+                    sub_attempts,
                     cand,
                     StatusCode::OK,
                     None,
                     attempt_started.elapsed().as_millis() as i64,
-                ));
+                );
                 state.stats.active_requests.fetch_sub(1, Ordering::Relaxed);
                 state
                     .stats
@@ -4246,12 +4406,14 @@ async fn execute_image_endpoint(
                 return result.response;
             }
             Err((status, err_msg)) => {
-                attempts.push(attempt(
+                record_candidate_attempts(
+                    &mut attempts,
+                    sub_attempts,
                     cand,
                     status,
                     Some(summarize_error(&err_msg)),
                     attempt_started.elapsed().as_millis() as i64,
-                ));
+                );
                 last_error = err_msg;
                 last_status = status;
                 if status == StatusCode::BAD_REQUEST || status == StatusCode::UNAUTHORIZED {
@@ -4444,6 +4606,7 @@ async fn handle_images_edits(
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn dispatch_openai_request(
     state: &GatewayState,
     req: &OpenAIChatRequest,
@@ -4454,6 +4617,7 @@ async fn dispatch_openai_request(
     client_ua: Option<&str>,
     client_type: &str,
     headers: &HeaderMap,
+    sub_attempts: &mut Vec<LogAttempt>,
 ) -> Result<DispatchResult, (StatusCode, String)> {
     let client = &state.http_client;
     let mut req_body = req.clone();
@@ -4468,7 +4632,16 @@ async fn dispatch_openai_request(
 
     match cand.provider.protocol.as_str() {
         "chatgpt" => {
-            dispatch_chatgpt_request(state, &req_body, cand, req_id, is_stream, true).await
+            dispatch_chatgpt_request(
+                state,
+                &req_body,
+                cand,
+                req_id,
+                is_stream,
+                true,
+                sub_attempts,
+            )
+            .await
         }
         "openai" | "openrouter" | "ollama" => {
             let url = resolve_upstream_endpoint(&cand.provider.base_url, "/chat/completions");
@@ -4825,6 +4998,7 @@ async fn dispatch_openai_request(
                 session_hint.as_deref(),
                 req_id,
                 cand.api_key.as_deref().or(client_key),
+                sub_attempts,
             )
             .await?;
 
@@ -5129,6 +5303,7 @@ async fn handle_gemini_generate_content(
         }
 
         let attempt_started = Instant::now();
+        let mut sub_attempts: Vec<LogAttempt> = Vec::new();
         let resp_result = dispatch_gemini_request(
             &state,
             &req_body,
@@ -5140,6 +5315,7 @@ async fn handle_gemini_generate_content(
             client_ua,
             &client_type,
             &headers,
+            &mut sub_attempts,
         )
         .await;
 
@@ -5148,12 +5324,14 @@ async fn handle_gemini_generate_content(
                 let latency_ms = start_time.elapsed().as_millis() as i64;
                 state.stats.active_requests.fetch_sub(1, Ordering::Relaxed);
                 if !is_count_tokens {
-                    attempts.push(attempt(
+                    record_candidate_attempts(
+                        &mut attempts,
+                        sub_attempts,
                         cand,
                         StatusCode::OK,
                         None,
                         attempt_started.elapsed().as_millis() as i64,
-                    ));
+                    );
                     state
                         .stats
                         .total_prompt_tokens
@@ -5189,7 +5367,14 @@ async fn handle_gemini_generate_content(
             }
             Err((status, err_text)) => {
                 let attempt_latency = attempt_started.elapsed().as_millis() as i64;
-                attempts.push(attempt(cand, status, Some(err_text.clone()), attempt_latency));
+                record_candidate_attempts(
+                    &mut attempts,
+                    sub_attempts,
+                    cand,
+                    status,
+                    Some(summarize_error(&err_text)),
+                    attempt_latency,
+                );
                 last_error = err_text;
                 last_status = status;
                 tracing::warn!(
@@ -5243,6 +5428,7 @@ async fn handle_gemini_generate_content(
         .into_response()
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn dispatch_gemini_request(
     state: &GatewayState,
     req_body: &Value,
@@ -5254,6 +5440,7 @@ async fn dispatch_gemini_request(
     client_ua: Option<&str>,
     client_type: &str,
     headers: &HeaderMap,
+    sub_attempts: &mut Vec<LogAttempt>,
 ) -> Result<DispatchResult, (StatusCode, String)> {
     let is_count_tokens = method == "countTokens";
     let timeout = if is_count_tokens {
@@ -5284,6 +5471,7 @@ async fn dispatch_gemini_request(
                     &cand.target_model,
                     is_subscription_pool,
                 );
+                let mut ignored_attempts = Vec::new();
                 let resp_val = match send_gemini_upstream_request(
                     state,
                     cand,
@@ -5297,6 +5485,7 @@ async fn dispatch_gemini_request(
                     session_hint.as_deref(),
                     req_id,
                     cand.api_key.as_deref().or(client_key),
+                    &mut ignored_attempts,
                 )
                 .await
                 {
@@ -5340,6 +5529,7 @@ async fn dispatch_gemini_request(
                 session_hint.as_deref(),
                 req_id,
                 cand.api_key.as_deref().or(client_key),
+                sub_attempts,
             )
             .await?;
 
@@ -5478,6 +5668,7 @@ async fn dispatch_gemini_request(
                 client_ua,
                 client_type,
                 headers,
+                sub_attempts,
             )
             .await?;
 
@@ -5594,7 +5785,27 @@ fn log_request(state: &GatewayState, log: RequestLog) {
     emit_log_event(state, &log);
 }
 
+fn subscription_account_label(account: &crate::db::SubscriptionAccount) -> String {
+    account
+        .email
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&account.id)
+        .to_string()
+}
+
 fn attempt(candidate: &RouteCandidate, status: StatusCode, error: Option<String>, latency_ms: i64) -> LogAttempt {
+    attempt_with_account(candidate, status, error, latency_ms, None)
+}
+
+fn attempt_with_account(
+    candidate: &RouteCandidate,
+    status: StatusCode,
+    error: Option<String>,
+    latency_ms: i64,
+    account: Option<String>,
+) -> LogAttempt {
     LogAttempt {
         provider_id: candidate.provider.id.clone(),
         provider_name: candidate.provider.name.clone(),
@@ -5602,6 +5813,33 @@ fn attempt(candidate: &RouteCandidate, status: StatusCode, error: Option<String>
         status: status.as_u16() as i32,
         error,
         latency_ms,
+        account,
+    }
+}
+
+fn record_candidate_attempts(
+    attempts: &mut Vec<LogAttempt>,
+    mut sub_attempts: Vec<LogAttempt>,
+    candidate: &RouteCandidate,
+    status: StatusCode,
+    error: Option<String>,
+    latency_ms: i64,
+) {
+    if sub_attempts.is_empty() {
+        attempts.push(attempt(candidate, status, error, latency_ms));
+    } else {
+        let code = status.as_u16() as i32;
+        if !(200..300).contains(&code)
+            && sub_attempts
+                .last()
+                .is_some_and(|a| (200..300).contains(&a.status))
+        {
+            if let Some(last) = sub_attempts.last_mut() {
+                last.status = code;
+                last.error = error;
+            }
+        }
+        attempts.extend(sub_attempts);
     }
 }
 
@@ -6765,6 +7003,219 @@ mod tests {
         assert_eq!(logs[0].incoming_model, "gemini-4-neon");
         assert_eq!(logs[0].routed_model, "gemini-4-neon-xhigh");
 
+        gw_handle.abort();
+        up_handle.abort();
+        let _ = std::fs::remove_dir_all(tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn antigravity_subscription_single_ua_404_failover_and_account_attempt_logs() {
+        let seen_uas = Arc::new(tokio::sync::Mutex::new(Vec::<Vec<String>>::new()));
+        let seen_uas_clone = seen_uas.clone();
+        let ultra_force_429 = Arc::new(AtomicBool::new(false));
+        let ultra_429_clone = ultra_force_429.clone();
+
+        let upstream_app = axum::Router::new().route(
+            "/v1internal:generateContent",
+            axum::routing::post(move |headers: HeaderMap| {
+                let seen_uas_clone = seen_uas_clone.clone();
+                let ultra_429_clone = ultra_429_clone.clone();
+                async move {
+                    let uas: Vec<String> = headers
+                        .get_all("user-agent")
+                        .iter()
+                        .filter_map(|v| v.to_str().ok().map(str::to_string))
+                        .collect();
+                    seen_uas_clone.lock().await.push(uas);
+
+                    let auth = headers
+                        .get("authorization")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    if auth == "Bearer tok_pro" {
+                        return (
+                            StatusCode::NOT_FOUND,
+                            axum::Json(json!({
+                                "error": {
+                                    "code": 404,
+                                    "message": "Requested entity was not found.",
+                                    "status": "NOT_FOUND"
+                                }
+                            })),
+                        )
+                            .into_response();
+                    }
+                    if ultra_429_clone.load(Ordering::Relaxed) {
+                        return (
+                            StatusCode::TOO_MANY_REQUESTS,
+                            axum::Json(json!({
+                                "error": {
+                                    "code": 429,
+                                    "message": "Resource has been exhausted (e.g. check quota).",
+                                    "status": "RESOURCE_EXHAUSTED"
+                                }
+                            })),
+                        )
+                            .into_response();
+                    }
+                    axum::Json(json!({
+                        "response": {
+                            "candidates": [{
+                                "content": { "role": "model", "parts": [{ "text": "ok" }] },
+                                "finishReason": "STOP"
+                            }],
+                            "usageMetadata": { "promptTokenCount": 5, "candidatesTokenCount": 2 }
+                        }
+                    }))
+                    .into_response()
+                }
+            }),
+        );
+
+        let up_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = up_listener.local_addr().unwrap();
+        let up_handle = tokio::spawn(async move {
+            axum::serve(up_listener, upstream_app).await.unwrap();
+        });
+
+        let (db, tmp_dir) = test_temp_db("ag_sub_ua_404_log");
+        db.save_provider(&crate::db::Provider {
+            id: "prov_ag".to_string(),
+            name: "Antigravity".to_string(),
+            protocol: "gemini".to_string(),
+            base_url: format!("http://{}", up_addr),
+            preset_id: Some("antigravity".to_string()),
+            auth_type: Some("subscription_pool".to_string()),
+            api_keys: vec![],
+            models: vec![
+                "gemini-4-neon-low".to_string(),
+                "gemini-4-neon-xhigh".to_string(),
+            ],
+            default_model: None,
+            is_default: false,
+            enabled: true,
+            priority: 40,
+            weight: 1,
+            timeout_secs: 60,
+            latency_ms: None,
+            created_at: None,
+            updated_at: None,
+        })
+        .unwrap();
+
+        let future_exp = chrono::Utc::now().timestamp() + 3600;
+        let pro_id = format!("sub_pro_{}", uuid::Uuid::new_v4().simple());
+        let ultra_id = format!("sub_ultra_{}", uuid::Uuid::new_v4().simple());
+
+        // 模拟 pro 账号快照过期，仍包含 gemini-4-neon-xhigh
+        db.save_subscription_account(&crate::db::SubscriptionAccount {
+            id: pro_id.clone(),
+            provider_id: "prov_ag".to_string(),
+            account_type: "antigravity".to_string(),
+            email: Some("pro@example.com".to_string()),
+            access_token: "tok_pro".to_string(),
+            refresh_token: None,
+            expires_at: future_exp,
+            cooldown_until: 0,
+            enabled: true,
+            plan_type: None,
+            supported_models: Some(vec![
+                "gemini-4-neon-low".to_string(),
+                "gemini-4-neon-xhigh".to_string(),
+            ]),
+            auth_invalid: false,
+            created_at: "2026-01-01T00:00:00Z".to_string(),
+            updated_at: "2026-01-01T00:00:00Z".to_string(),
+        })
+        .unwrap();
+
+        db.save_subscription_account(&crate::db::SubscriptionAccount {
+            id: ultra_id.clone(),
+            provider_id: "prov_ag".to_string(),
+            account_type: "antigravity".to_string(),
+            email: Some("ultra@example.com".to_string()),
+            access_token: "tok_ultra".to_string(),
+            refresh_token: None,
+            expires_at: future_exp,
+            cooldown_until: 0,
+            enabled: true,
+            plan_type: None,
+            supported_models: Some(vec![
+                "gemini-4-neon-low".to_string(),
+                "gemini-4-neon-xhigh".to_string(),
+            ]),
+            auth_invalid: false,
+            created_at: "2026-01-02T00:00:00Z".to_string(),
+            updated_at: "2026-01-02T00:00:00Z".to_string(),
+        })
+        .unwrap();
+
+        // 临时给 ultra 挂软退避，确保第一次必先命中 pro 触发 404 自愈切号
+        crate::oauth::mark_account_model_soft_backoff(&ultra_id, "gemini-4-neon-xhigh", 30);
+
+        let (gw_base, gw_handle) = spawn_test_gateway(db.clone()).await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        // 1. 首次请求：pro 404 -> 自动剔除并切到 ultra 200
+        let resp = client
+            .post(format!("{}/v1/messages", gw_base))
+            .header("user-agent", "claude-cli/2.1.0")
+            .json(&json!({
+                "model": "antigravity/gemini-4-neon-xhigh",
+                "max_tokens": 64,
+                "messages": [{ "role": "user", "content": "hi" }]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        // 验证每次发给上游都只有 1 条 Antigravity UA，不夹带客户端 claude-cli UA
+        let captured_uas = seen_uas.lock().await.clone();
+        assert_eq!(captured_uas.len(), 2);
+        for uas in &captured_uas {
+            assert_eq!(uas, &vec![crate::oauth::antigravity_user_agent().to_string()]);
+        }
+
+        // 验证 pro 账号已自动剔除 gemini-4-neon-xhigh
+        let pro_after = db.get_subscription_account_by_id(&pro_id).unwrap().unwrap();
+        assert_eq!(
+            pro_after.supported_models,
+            Some(vec!["gemini-4-neon-low".to_string()])
+        );
+
+        // 验证日志准确记录了两条逐账号尝试轨迹
+        let logs = db.get_logs(10, 0).unwrap();
+        assert_eq!(logs[0].status_code, 200);
+        assert_eq!(logs[0].attempts.len(), 2);
+        assert_eq!(logs[0].attempts[0].account.as_deref(), Some("pro@example.com"));
+        assert_eq!(logs[0].attempts[0].status, 404);
+        assert_eq!(logs[0].attempts[1].account.as_deref(), Some("ultra@example.com"));
+        assert_eq!(logs[0].attempts[1].status, 200);
+
+        // 2. 第二次请求：ultra 返回 429，验证只命中有权账号 ultra 并在日志中记录其邮箱
+        ultra_force_429.store(true, Ordering::Relaxed);
+        let resp_429 = client
+            .post(format!("{}/v1/messages", gw_base))
+            .header("user-agent", "claude-cli/2.1.0")
+            .json(&json!({
+                "model": "antigravity/gemini-4-neon-xhigh",
+                "max_tokens": 64,
+                "messages": [{ "role": "user", "content": "hi again" }]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp_429.status(), StatusCode::TOO_MANY_REQUESTS);
+
+        let logs_after = db.get_logs(10, 0).unwrap();
+        assert_eq!(logs_after[0].status_code, 429);
+        assert_eq!(logs_after[0].attempts.len(), 1);
+        assert_eq!(logs_after[0].attempts[0].account.as_deref(), Some("ultra@example.com"));
+        assert_eq!(logs_after[0].attempts[0].status, 429);
+
+        crate::oauth::clear_all_account_memory_cooldowns(&pro_id);
+        crate::oauth::clear_all_account_memory_cooldowns(&ultra_id);
         gw_handle.abort();
         up_handle.abort();
         let _ = std::fs::remove_dir_all(tmp_dir);

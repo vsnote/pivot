@@ -1760,10 +1760,11 @@ pub fn is_model_unsupported_for_account(status: axum::http::StatusCode, body: &s
     }
 
     if status == axum::http::StatusCode::NOT_FOUND
-        && lower.contains("model")
-        && (lower.contains("not found")
-            || lower.contains("not_found")
-            || lower.contains("does not exist"))
+        && (lower.contains("requested entity was not found")
+            || (lower.contains("model")
+                && (lower.contains("not found")
+                    || lower.contains("not_found")
+                    || lower.contains("does not exist"))))
     {
         return true;
     }
@@ -2513,6 +2514,15 @@ mod tests {
         assert!(is_model_unsupported_for_account(
             StatusCode::BAD_REQUEST,
             r#"{"error":{"message":"This model is not supported for your account tier."}}"#
+        ));
+        assert!(is_model_unsupported_for_account(
+            StatusCode::NOT_FOUND,
+            r#"{"error":{"code":404,"message":"Requested entity was not found.","status":"NOT_FOUND"}}"#
+        ));
+        // 普通 404 不应误判为账号不支持该模型
+        assert!(!is_model_unsupported_for_account(
+            StatusCode::NOT_FOUND,
+            r#"<html><body>404 Not Found</body></html>"#
         ));
         // 限流、容量、鉴权失败绝不能误判为模型不支持
         assert!(!is_model_unsupported_for_account(

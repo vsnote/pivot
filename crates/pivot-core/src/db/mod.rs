@@ -91,6 +91,8 @@ pub struct LogAttempt {
     pub status: i32,
     pub error: Option<String>,
     pub latency_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -1565,6 +1567,7 @@ mod provider_tests {
                     status: 500,
                     error: Some("upstream exploded".into()),
                     latency_ms: 11,
+                    account: Some("ultra@example.com".into()),
                 },
                 LogAttempt {
                     provider_id: "secondary".into(),
@@ -1573,6 +1576,7 @@ mod provider_tests {
                     status: 429,
                     error: None,
                     latency_ms: 31,
+                    account: None,
                 },
             ],
         };
@@ -1584,7 +1588,16 @@ mod provider_tests {
         assert_eq!(stored[0].attempts[0].provider_id, "primary");
         assert_eq!(stored[0].attempts[0].status, 500);
         assert_eq!(stored[0].attempts[0].error.as_deref(), Some("upstream exploded"));
+        assert_eq!(stored[0].attempts[0].account.as_deref(), Some("ultra@example.com"));
         assert_eq!(stored[0].attempts[1].latency_ms, 31);
+        assert_eq!(stored[0].attempts[1].account, None);
+
+        // 旧日志 JSON 不含 account 字段时向后兼容
+        let legacy: LogAttempt = serde_json::from_str(
+            r#"{"providerId":"p","providerName":"P","model":"m","status":200,"error":null,"latencyMs":5}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.account, None);
         drop(db);
         let _ = std::fs::remove_file(path);
     }
