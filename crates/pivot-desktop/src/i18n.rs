@@ -27,6 +27,7 @@ impl Locale {
             (_, "openrouter") => "OpenRouter",
             (_, "ollama") => "Ollama",
             (_, "chatgpt") => "ChatGPT",
+            (_, "grok") => "Grok",
             _ => "OpenAI",
         }
     }

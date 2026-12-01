@@ -4,6 +4,7 @@ use crate::i18n::Locale;
 use crate::theme::ThemePalette;
 use crate::views::providers::list::is_subscription_provider;
 use crate::views::providers::model_pool::render_compact_tooltip;
+use crate::views::providers::subscription::{render_plan_badge, resolve_account_plan};
 use crate::PivotApp;
 use gpui_kit::assets::IconName;
 use gpui_kit::base::{Align, Placement, Positioner};
@@ -128,12 +129,8 @@ pub fn render_provider_context_menu(
 
     let is_testing = app.testing_latencies.contains_key(&provider.id);
     let latency_ms = app.latencies.get(&provider.id).copied();
-    let url_copy_key = format!("ctx_url_{}", provider.id);
-    let is_url_copied = app.copied_id.as_deref() == Some(url_copy_key.as_str());
 
     let prov_id_for_test = provider.id.clone();
-    let prov_id_for_copy = provider.id.clone();
-    let prov_url_for_copy = provider.base_url.clone();
     let prov_for_edit = provider.clone();
     let prov_for_del = provider.clone();
     let prov_id_for_refresh = provider.id.clone();
@@ -384,23 +381,37 @@ pub fn render_provider_context_menu(
                                 };
                                 let is_cd = acc.cooldown_until > now_sec;
                                 let cd_mins = ((acc.cooldown_until - now_sec + 59) / 60).max(1);
+                                let plan_badge = resolve_account_plan(acc, active_quota.as_ref());
 
                                 col.child(
                                     div()
                                         .flex()
                                         .items_center()
                                         .justify_between()
+                                        .gap(px(6.0))
                                         .px(px(6.0))
                                         .text_size(px(10.0))
                                         .child(
                                             div()
-                                                .max_w(px(170.0))
-                                                .truncate()
-                                                .text_color(palette.muted_foreground)
-                                                .child(email_label),
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(5.0))
+                                                .min_w_0()
+                                                .flex_1()
+                                                .child(
+                                                    div()
+                                                        .min_w_0()
+                                                        .truncate()
+                                                        .text_color(palette.muted_foreground)
+                                                        .child(email_label),
+                                                )
+                                                .when_some(plan_badge, |el, plan| {
+                                                    el.child(render_plan_badge(plan, palette))
+                                                }),
                                         )
                                         .child(if is_cd {
                                             div()
+                                                .flex_shrink_0()
                                                 .text_color(palette.amber_text)
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .child(format!(
@@ -410,6 +421,7 @@ pub fn render_provider_context_menu(
                                                 ))
                                         } else if let Some((fam_name, fam_rem)) = family_cd {
                                             div()
+                                                .flex_shrink_0()
                                                 .text_color(palette.amber_text)
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .child(format!(
@@ -420,10 +432,12 @@ pub fn render_provider_context_menu(
                                                 ))
                                         } else if !acc.enabled {
                                             div()
+                                                .flex_shrink_0()
                                                 .text_color(palette.subtext)
                                                 .child(locale.pick("已停用", "Disabled"))
                                         } else {
                                             div()
+                                                .flex_shrink_0()
                                                 .flex()
                                                 .items_center()
                                                 .gap(px(4.0))
@@ -736,44 +750,6 @@ pub fn render_provider_context_menu(
                             )
                         }),
                 )
-                // 复制 Base URL（非订阅渠道）
-                .when(!is_sub && !provider.base_url.is_empty(), |col| {
-                    col.child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(7.5))
-                            .px(px(9.0))
-                            .py(px(5.0))
-                            .rounded(px(5.0))
-                            .cursor_pointer()
-                            .text_size(px(11.5))
-                            .text_color(palette.foreground)
-                            .hover(move |s| s.bg(palette.accent))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| {
-                                    this.copy_to_clipboard(
-                                        format!("ctx_url_{}", prov_id_for_copy),
-                                        prov_url_for_copy.clone(),
-                                        cx,
-                                    );
-                                    this.context_menu = None;
-                                    cx.notify();
-                                }),
-                            )
-                            .child(if is_url_copied {
-                                lucide_icon(IconName::Check, 13.0, palette.emerald_text)
-                            } else {
-                                lucide_icon(IconName::Copy, 13.0, palette.muted_foreground)
-                            })
-                            .child(if is_url_copied {
-                                locale.pick("已复制", "Copied")
-                            } else {
-                                locale.pick("复制 Base URL", "Copy Base URL")
-                            }),
-                    )
-                })
                 // 编辑服务商配置
                 .child(
                     div()

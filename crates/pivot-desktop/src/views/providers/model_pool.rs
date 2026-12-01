@@ -1,14 +1,21 @@
 use crate::components::button::{render_segmented_tabs, NativeButton, SegmentedTabsSize};
 use crate::components::icons::{lucide_icon, lucide_spinner};
 use crate::components::text_input::NativeTextInput;
+use crate::i18n::Locale;
 use crate::theme::ThemePalette;
-use crate::views::providers::editor::{ModelFilterTab, ProviderEditorState};
+use crate::views::providers::editor::{ModelAccountFilter, ModelFilterTab, ProviderEditorState};
+use crate::views::providers::subscription::{
+    account_supported_logical_count, compute_model_coverage, pool_has_heterogeneous_tiers,
+    render_plan_badge, resolve_account_plan, ModelAccountCoverage,
+};
 use crate::PivotApp;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
+use pivot_core::db::SubscriptionAccount;
 use pivot_core::model_catalog::{collapse_provider_models, LogicalModelEntry};
+use pivot_core::oauth::{account_supports_model, AccountQuota};
 use std::collections::{HashMap, HashSet};
 
 pub(crate) fn render_compact_tooltip(text: &str, window: &mut Window, cx: &mut App) -> AnyView {
@@ -26,14 +33,6 @@ pub(crate) fn render_compact_tooltip(text: &str, window: &mut Window, cx: &mut A
     .text_size(px(10.5))
     .build(window, cx)
 }
-
-struct FamilyGroup {
-    label: &'static str,
-    logical_count: usize,
-    raw_members: Vec<String>,
-}
-
-type FamilySpec = (&'static str, fn(&str) -> bool);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PoolEntry {
@@ -145,11 +144,6 @@ fn filter_pool_entries(
                         return false;
                     }
                 }
-                ModelFilterTab::Unselected => {
-                    if any_sel {
-                        return false;
-                    }
-                }
             }
             entry_matches_query(entry, search_q)
         })
@@ -159,45 +153,102 @@ fn filter_pool_entries(
     build_pool_entries(matched)
 }
 
-fn detect_family_groups(logical_pool: &[LogicalModelEntry]) -> Vec<FamilyGroup> {
-    if logical_pool.len() < 5 {
-        return Vec::new();
-    }
-    let specs: [FamilySpec; 5] = [
-        ("Claude", |s| s.contains("claude")),
-        ("GPT", |s| {
-            s.contains("gpt")
-                || s.starts_with("o1")
-                || s.starts_with("o3")
-                || s.starts_with("o4")
-                || s.contains("/o1")
-                || s.contains("/o3")
-                || s.contains("/o4")
-        }),
-        ("Gemini", |s| s.contains("gemini")),
-        ("DeepSeek", |s| s.contains("deepseek")),
-        ("Qwen", |s| s.contains("qwen")),
-    ];
+fn short_account_name(acc: &SubscriptionAccount) -> String {
+    acc.email
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|email| email.split('@').next().unwrap_or(email).to_string())
+        .unwrap_or_else(|| {
+            let short: String = acc.id.chars().take(8).collect();
+            format!("Account {}", short)
+        })
+}
 
-    let mut out = Vec::new();
-    for (label, pred) in specs {
-        let mut logical_count = 0usize;
-        let mut raw_members = Vec::new();
-        for entry in logical_pool {
-            if pred(&entry.logical_id.to_lowercase()) {
-                logical_count += 1;
-                raw_members.extend(entry.raw_ids.iter().cloned());
-            }
-        }
-        if logical_count >= 2 {
-            out.push(FamilyGroup {
-                label,
-                logical_count,
-                raw_members,
-            });
+fn filter_entries_by_account(
+    entries: Vec<PoolEntry>,
+    accounts: &[SubscriptionAccount],
+    quotas: &HashMap<String, AccountQuota>,
+    account_filter: &ModelAccountFilter,
+) -> Vec<PoolEntry> {
+    match account_filter {
+        ModelAccountFilter::AllAccounts => entries,
+        ModelAccountFilter::CommonOnly => entries
+            .into_iter()
+            .filter(|pe| {
+                let cov = compute_model_coverage(accounts, quotas, &pe.logical.raw_ids);
+                cov.total_enabled > 0 && cov.supported_enabled == cov.total_enabled
+            })
+            .collect(),
+        ModelAccountFilter::Account(target_id) => {
+            let Some(acc) = accounts.iter().find(|a| &a.id == target_id) else {
+                return entries;
+            };
+            entries
+                .into_iter()
+                .filter(|pe| {
+                    pe.logical
+                        .raw_ids
+                        .iter()
+                        .any(|id| account_supports_model(acc, id))
+                })
+                .collect()
         }
     }
-    out
+}
+
+fn render_coverage_badge(
+    id: String,
+    cov: &ModelAccountCoverage,
+    locale: Locale,
+    palette: ThemePalette,
+) -> Option<Stateful<Div>> {
+    if cov.total_enabled <= 1
+        || cov.supported_enabled == 0
+        || cov.supported_enabled >= cov.total_enabled
+    {
+        return None;
+    }
+
+    let is_exclusive = cov.exclusive_plan.is_some();
+    let label = if let Some(ref plan) = cov.exclusive_plan {
+        if locale == Locale::ZhCn {
+            format!("仅 {}", plan)
+        } else {
+            format!("{} only", plan)
+        }
+    } else if locale == Locale::ZhCn {
+        format!("{}/{} 账号", cov.supported_enabled, cov.total_enabled)
+    } else {
+        format!("{}/{}", cov.supported_enabled, cov.total_enabled)
+    };
+
+    let tip = format!(
+        "{}: {}",
+        locale.pick("支持账号", "Supported"),
+        cov.supported_labels.join("、")
+    );
+
+    let (bg, fg) = if is_exclusive {
+        (palette.blue_soft_bg, palette.blue_text)
+    } else {
+        (palette.secondary, palette.muted_foreground)
+    };
+
+    Some(
+        div()
+            .id(SharedString::from(id))
+            .px(px(5.0))
+            .py(px(0.5))
+            .rounded(px(3.5))
+            .bg(bg)
+            .text_size(px(9.5))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(fg)
+            .flex_shrink_0()
+            .tooltip(move |w, cx| render_compact_tooltip(&tip, w, cx))
+            .child(label),
+    )
 }
 
 fn render_compact_tag(tag: &str, palette: ThemePalette) -> Div {
@@ -274,8 +325,26 @@ pub fn render_model_pool_section(
         .trim()
         .to_lowercase();
 
-    let filtered_entries =
+    let is_heterogeneous = is_subscription
+        && pool_has_heterogeneous_tiers(
+            &editor.sub_accounts,
+            &editor.sub_quotas,
+            &editor.model_pool,
+        );
+
+    let base_filtered_entries =
         filter_pool_entries(&logical_pool, &selected_set, editor.model_filter, &search_q);
+    let filtered_entries = if is_heterogeneous {
+        filter_entries_by_account(
+            base_filtered_entries,
+            &editor.sub_accounts,
+            &editor.sub_quotas,
+            &editor.model_account_filter,
+        )
+    } else {
+        base_filtered_entries
+    };
+    let filtered_count = filtered_entries.len();
     let filtered_raw_ids: Vec<String> = filtered_entries
         .iter()
         .flat_map(|pe| pe.logical.raw_ids.iter().cloned())
@@ -284,8 +353,37 @@ pub fn render_model_pool_section(
         && filtered_raw_ids
             .iter()
             .all(|m| selected_set.contains(m.as_str()));
+    let show_batch_btn =
+        !filtered_raw_ids.is_empty() && (all_filtered_selected || filtered_count <= 30 || !search_q.is_empty());
 
-    let family_groups = detect_family_groups(&logical_pool);
+    let cur_url = editor.base_url_input.read(cx).value().trim().to_string();
+    let has_api_key = !editor.collect_api_keys(cx).is_empty();
+    let keyless_fetch = editor
+        .preset_id
+        .as_deref()
+        .map(pivot_core::db::presets::preset_supports_keyless_model_fetch)
+        .unwrap_or(false)
+        || editor.protocol == "ollama"
+        || cur_url.contains("localhost")
+        || cur_url.contains("127.0.0.1");
+    let can_direct_fetch = !is_subscription && (keyless_fetch || has_api_key);
+    let account_filter_label = match &editor.model_account_filter {
+        ModelAccountFilter::AllAccounts => locale.pick("全部账号", "All Accounts").to_string(),
+        ModelAccountFilter::CommonOnly => locale.pick("全池通用", "All-tier").to_string(),
+        ModelAccountFilter::Account(aid) => editor
+            .sub_accounts
+            .iter()
+            .find(|a| &a.id == aid)
+            .map(|acc| {
+                let short = short_account_name(acc);
+                if let Some(plan) = resolve_account_plan(acc, editor.sub_quotas.get(&acc.id)) {
+                    format!("{} · {}", short, plan)
+                } else {
+                    short
+                }
+            })
+            .unwrap_or_else(|| locale.pick("全部账号", "All Accounts").to_string()),
+    };
     let app_entity = cx.entity();
 
     let can_sync = if is_subscription {
@@ -315,12 +413,16 @@ pub fn render_model_pool_section(
     };
 
     div()
+        .flex_1()
+        .min_h_0()
+        .w_full()
         .flex()
         .flex_col()
-        .gap(px(5.0))
-        // 1. 顶部标签 + 计数胶囊 + 未提供移除胶囊 + 同步按钮
+        .gap(px(6.0))
+        // 1. 顶部操作行：异构账号筛选（若有） + 精简计数 + 未提供移除 + 同步按钮
         .child(
             div()
+                .flex_shrink_0()
                 .flex()
                 .items_center()
                 .justify_between()
@@ -331,17 +433,68 @@ pub fn render_model_pool_section(
                         .items_center()
                         .gap(px(6.0))
                         .flex_wrap()
-                        .child(
-                            div()
-                                .text_size(px(11.5))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(palette.foreground)
-                                .child(locale.pick("模型", "Models")),
-                        )
+                        .min_w_0()
+                        .when(is_heterogeneous && !editor.model_pool.is_empty(), |el| {
+                            let is_filtered =
+                                editor.model_account_filter != ModelAccountFilter::AllAccounts;
+                            el.child(
+                                div()
+                                    .id("toggle_account_filter_picker")
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(3.5))
+                                    .h(px(23.0))
+                                    .max_w(px(150.0))
+                                    .px(px(7.0))
+                                    .rounded(px(5.0))
+                                    .bg(if editor.account_filter_picker_open || is_filtered {
+                                        palette.secondary
+                                    } else {
+                                        palette.background
+                                    })
+                                    .border_1()
+                                    .border_color(if is_filtered {
+                                        palette.ring_border
+                                    } else {
+                                        palette.input
+                                    })
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(palette.accent))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            if let Some(ed) = this.editor.as_mut() {
+                                                ed.account_filter_picker_open =
+                                                    !ed.account_filter_picker_open;
+                                                cx.notify();
+                                            }
+                                        }),
+                                    )
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_size(px(10.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(palette.foreground)
+                                            .child(account_filter_label.clone()),
+                                    )
+                                    .child(lucide_icon(
+                                        if editor.account_filter_picker_open {
+                                            IconName::ChevronUp
+                                        } else {
+                                            IconName::ChevronDown
+                                        },
+                                        10.5,
+                                        palette.muted_foreground,
+                                    )),
+                            )
+                        })
                         .child(
                             div()
                                 .px(px(5.5))
-                                .py(px(1.0))
+                                .py(px(1.5))
                                 .rounded(px(4.0))
                                 .bg(if selected_count > 0 {
                                     palette.secondary
@@ -351,17 +504,11 @@ pub fn render_model_pool_section(
                                 .text_size(px(10.0))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(if selected_count > 0 {
-                                    palette.foreground
+                                    palette.muted_foreground
                                 } else {
                                     palette.amber_text
                                 })
-                                .child(format!(
-                                    "{} {} / {} {}",
-                                    locale.pick("已选", "Selected"),
-                                    selected_count,
-                                    locale.pick("共", "of"),
-                                    total_pool
-                                )),
+                                .child(format!("{} / {}", selected_count, total_pool)),
                         )
                         .when(stale_count > 0, |el| {
                             el.child(
@@ -433,7 +580,7 @@ pub fn render_model_pool_section(
                                 .child(if editor.fetching_models {
                                     locale.pick("正在获取…", "Fetching…")
                                 } else if is_subscription {
-                                    locale.pick("同步账号模型", "Sync Models")
+                                    locale.pick("同步模型", "Sync")
                                 } else if editor.upstream_models.is_some() {
                                     locale.pick("刷新上游", "Refresh")
                                 } else {
@@ -442,9 +589,182 @@ pub fn render_model_pool_section(
                         ),
                 ),
         )
-        // 2. 一体化紧凑模型池卡片容器
+        // 1.1 异构账号范围展开选项栏（位于操作行与模型卡片之间，仅展开时显示）
+        .when(
+            !editor.model_pool.is_empty()
+                && is_heterogeneous
+                && editor.account_filter_picker_open,
+            |root| {
+                let mut bar = div()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .flex_wrap()
+                    .gap(px(4.0))
+                    .px(px(7.0))
+                    .py(px(5.0))
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(palette.border_subtle)
+                    .bg(palette.muted_subtle);
+
+                let is_all = editor.model_account_filter == ModelAccountFilter::AllAccounts;
+                let is_common = editor.model_account_filter == ModelAccountFilter::CommonOnly;
+
+                bar = bar
+                    .child(
+                        div()
+                            .id("acc_filter_all")
+                            .px(px(7.0))
+                            .py(px(3.0))
+                            .rounded(px(4.5))
+                            .cursor_pointer()
+                            .bg(if is_all {
+                                palette.accent
+                            } else {
+                                palette.card
+                            })
+                            .border_1()
+                            .border_color(if is_all {
+                                palette.ring_border
+                            } else {
+                                palette.border_subtle
+                            })
+                            .text_size(px(10.5))
+                            .font_weight(if is_all {
+                                FontWeight::MEDIUM
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(palette.foreground)
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    if let Some(ed) = this.editor.as_mut() {
+                                        ed.model_account_filter = ModelAccountFilter::AllAccounts;
+                                        ed.account_filter_picker_open = false;
+                                        cx.notify();
+                                    }
+                                }),
+                            )
+                            .child(format!(
+                                "{} ({})",
+                                locale.pick("全部账号", "All"),
+                                total_pool
+                            )),
+                    )
+                    .child(
+                        div()
+                            .id("acc_filter_common")
+                            .px(px(7.0))
+                            .py(px(3.0))
+                            .rounded(px(4.5))
+                            .cursor_pointer()
+                            .bg(if is_common {
+                                palette.accent
+                            } else {
+                                palette.card
+                            })
+                            .border_1()
+                            .border_color(if is_common {
+                                palette.ring_border
+                            } else {
+                                palette.border_subtle
+                            })
+                            .text_size(px(10.5))
+                            .font_weight(if is_common {
+                                FontWeight::MEDIUM
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(palette.foreground)
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    if let Some(ed) = this.editor.as_mut() {
+                                        ed.model_account_filter = ModelAccountFilter::CommonOnly;
+                                        ed.account_filter_picker_open = false;
+                                        cx.notify();
+                                    }
+                                }),
+                            )
+                            .child(locale.pick("全池通用", "Common")),
+                    );
+
+                for acc in editor.sub_accounts.iter().filter(|a| a.enabled) {
+                    let is_cur =
+                        editor.model_account_filter == ModelAccountFilter::Account(acc.id.clone());
+                    let short = short_account_name(acc);
+                    let plan_opt = resolve_account_plan(acc, editor.sub_quotas.get(&acc.id));
+                    let cnt_opt = account_supported_logical_count(acc, &editor.model_pool);
+                    let target_id = acc.id.clone();
+
+                    bar = bar.child(
+                        div()
+                            .id(SharedString::from(format!("acc_filter_{}", acc.id)))
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .px(px(7.0))
+                            .py(px(2.5))
+                            .rounded(px(4.5))
+                            .cursor_pointer()
+                            .bg(if is_cur {
+                                palette.accent
+                            } else {
+                                palette.card
+                            })
+                            .border_1()
+                            .border_color(if is_cur {
+                                palette.ring_border
+                            } else {
+                                palette.border_subtle
+                            })
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    if let Some(ed) = this.editor.as_mut() {
+                                        ed.model_account_filter =
+                                            ModelAccountFilter::Account(target_id.clone());
+                                        ed.account_filter_picker_open = false;
+                                        cx.notify();
+                                    }
+                                }),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .font_weight(if is_cur {
+                                        FontWeight::MEDIUM
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .text_color(palette.foreground)
+                                    .child(short),
+                            )
+                            .when_some(plan_opt, |el, plan| el.child(render_plan_badge(plan, palette)))
+                            .when_some(cnt_opt, |el, cnt| {
+                                el.child(
+                                    div()
+                                        .text_size(px(9.5))
+                                        .text_color(palette.muted_foreground)
+                                        .child(format!("({})", cnt)),
+                                )
+                            }),
+                    );
+                }
+
+                root.child(bar)
+            },
+        )
+        // 2. 一体化全高模型池卡片容器
         .child(
             div()
+                .flex_1()
+                .min_h_0()
                 .w_full()
                 .rounded(px(8.0))
                 .bg(palette.card)
@@ -453,10 +773,11 @@ pub fn render_model_pool_section(
                 .overflow_hidden()
                 .flex()
                 .flex_col()
-                // 2.1 搜索与筛选工具栏
+                // 2.1 搜索与筛选工具栏（宽搜索框 + 全部/已选 + 全选）
                 .when(!editor.model_pool.is_empty(), |card| {
                     card.child(
                         div()
+                            .flex_shrink_0()
                             .flex()
                             .items_center()
                             .gap(px(6.0))
@@ -481,10 +802,6 @@ pub fn render_model_pool_section(
                                         ModelFilterTab::Selected,
                                         locale.pick("已选", "On").to_string(),
                                     ),
-                                    (
-                                        ModelFilterTab::Unselected,
-                                        locale.pick("未选", "Off").to_string(),
-                                    ),
                                 ],
                                 editor.model_filter,
                                 SegmentedTabsSize::Sm,
@@ -498,7 +815,7 @@ pub fn render_model_pool_section(
                                     });
                                 },
                             ))
-                            .when(!filtered_raw_ids.is_empty(), |el| {
+                            .when(show_batch_btn, |el| {
                                 let batch_targets = filtered_raw_ids.clone();
                                 let should_select = !all_filtered_selected;
                                 el.child(
@@ -524,100 +841,101 @@ pub fn render_model_pool_section(
                             }),
                     )
                 })
-                // 2.2 家族快捷胶囊条
-                .when(!family_groups.is_empty(), |el| {
-                    let mut bar = div()
-                        .flex()
-                        .items_center()
-                        .gap(px(4.5))
-                        .flex_wrap()
-                        .px(px(7.0))
-                        .py(px(4.5))
-                        .border_b_1()
-                        .border_color(palette.border_subtle)
-                        .bg(palette.muted_subtle);
-
-                    for grp in family_groups {
-                        let all_on = grp
-                            .raw_members
-                            .iter()
-                            .all(|m| selected_set.contains(m.as_str()));
-                        let any_on = grp
-                            .raw_members
-                            .iter()
-                            .any(|m| selected_set.contains(m.as_str()));
-                        let members = grp.raw_members.clone();
-                        let next_state = !all_on;
-
-                        bar = bar.child(
-                            div()
-                                .id(SharedString::from(format!("family_chip_{}", grp.label)))
-                                .px(px(6.5))
-                                .py(px(1.5))
-                                .rounded(px(99.0))
-                                .cursor_pointer()
-                                .border_1()
-                                .border_color(if all_on {
-                                    palette.primary
-                                } else if any_on {
-                                    palette.border
-                                } else {
-                                    palette.border_subtle
-                                })
-                                .bg(if all_on {
-                                    palette.primary
-                                } else {
-                                    palette.card
-                                })
-                                .text_size(px(10.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(if all_on {
-                                    palette.primary_foreground
-                                } else {
-                                    palette.muted_foreground
-                                })
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        this.editor_set_models_selected(
-                                            members.clone(),
-                                            next_state,
-                                            cx,
-                                        );
-                                    }),
-                                )
-                                .child(format!("{} ({})", grp.label, grp.logical_count)),
-                        );
-                    }
-                    el.child(bar)
-                })
-                // 2.3 模型自适应无轨道滚动列表
+                // 2.2 模型全高无轨道滚动列表
                 .child(if editor.model_pool.is_empty() {
-                    div()
-                        .py(px(18.0))
-                        .px(px(14.0))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_size(px(11.0))
-                        .text_color(palette.muted_foreground)
-                        .text_center()
-                        .child(if is_subscription {
-                            locale.pick(
+                    if editor.fetching_models {
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .py(px(24.0))
+                            .px(px(14.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .gap(px(6.0))
+                            .text_size(px(11.0))
+                            .text_color(palette.muted_foreground)
+                            .child(lucide_spinner(
+                                "pool_empty_fetch_spin",
+                                12.0,
+                                palette.muted_foreground,
+                            ))
+                            .child(locale.pick("正在获取上游模型…", "Fetching upstream models…"))
+                            .into_any_element()
+                    } else if is_subscription {
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .py(px(24.0))
+                            .px(px(14.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(11.0))
+                            .text_color(palette.muted_foreground)
+                            .text_center()
+                            .child(locale.pick(
                                 "连接账号后将自动同步可用订阅模型",
                                 "Connect an account to auto-sync subscription models",
+                            ))
+                            .into_any_element()
+                    } else if can_direct_fetch {
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .py(px(24.0))
+                            .px(px(14.0))
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .justify_center()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(palette.muted_foreground)
+                                    .text_center()
+                                    .child(locale.pick(
+                                        "可从上游接口拉取真实可用模型，或在下方手动添加",
+                                        "Fetch available models from upstream or add IDs manually below",
+                                    )),
                             )
-                        } else {
-                            locale.pick(
-                                "点击右上角「获取上游模型」或在下方手动输入模型 ID",
-                                "Click 'Fetch Models' above or add model IDs manually below",
+                            .child(
+                                NativeButton::new(
+                                    locale.pick("获取上游模型", "Fetch Models"),
+                                    palette,
+                                )
+                                .outline()
+                                .xs()
+                                .icon(IconName::RefreshCw)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.editor_fetch_models(cx);
+                                })),
                             )
-                        })
-                        .into_any_element()
+                            .into_any_element()
+                    } else {
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .py(px(24.0))
+                            .px(px(14.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(11.0))
+                            .text_color(palette.muted_foreground)
+                            .text_center()
+                            .child(locale.pick(
+                                "填写 API 密钥后可获取上游模型，或在下方手动添加",
+                                "Enter an API key to fetch models, or add model IDs manually below",
+                            ))
+                            .into_any_element()
+                    }
                 } else if filtered_entries.is_empty() {
                     div()
-                        .py(px(16.0))
+                        .flex_1()
+                        .min_h_0()
+                        .py(px(24.0))
                         .px(px(14.0))
                         .flex()
                         .items_center()
@@ -629,7 +947,8 @@ pub fn render_model_pool_section(
                 } else {
                     let mut scroll_list = div()
                         .id("editor_model_pool_scroll")
-                        .max_h(px(176.0))
+                        .flex_1()
+                        .min_h_0()
                         .overflow_y_scroll()
                         .track_scroll(&editor.pool_scroll_handle)
                         .p(px(4.0))
@@ -735,12 +1054,33 @@ pub fn render_model_pool_section(
                                 );
                             }
 
+                            let single_cov = if is_heterogeneous
+                                && !is_stale
+                                && !no_supporting_account
+                            {
+                                let cov = compute_model_coverage(
+                                    &editor.sub_accounts,
+                                    &editor.sub_quotas,
+                                    &[model_id.clone()],
+                                );
+                                render_coverage_badge(
+                                    format!("cov_single_{}", idx),
+                                    &cov,
+                                    locale,
+                                    palette,
+                                )
+                            } else {
+                                None
+                            };
+
+                            let show_actions = is_hovered || is_copied;
                             let mut right_content = div()
+                                .h(px(20.0))
                                 .flex()
                                 .items_center()
                                 .gap(px(4.0))
                                 .flex_shrink_0()
-                                .when(is_stale && is_checked, |el| {
+                                .when(!show_actions && is_stale && is_checked, |el| {
                                     el.child(
                                         div()
                                             .px(px(4.5))
@@ -754,7 +1094,10 @@ pub fn render_model_pool_section(
                                     )
                                 })
                                 .when(
-                                    is_checked && !is_stale && no_supporting_account,
+                                    !show_actions
+                                        && is_checked
+                                        && !is_stale
+                                        && no_supporting_account,
                                     |el| {
                                         el.child(
                                             div()
@@ -772,7 +1115,10 @@ pub fn render_model_pool_section(
                                         )
                                     },
                                 )
-                                .when(is_hovered || is_copied, |el| {
+                                .when(!show_actions, |el| {
+                                    el.when_some(single_cov, |inner, badge| inner.child(badge))
+                                })
+                                .when(show_actions, |el| {
                                     el.child(
                                         div()
                                             .id(SharedString::from(format!(
@@ -819,7 +1165,7 @@ pub fn render_model_pool_section(
                                     )
                                 });
 
-                            if is_hovered {
+                            if !is_subscription && is_hovered {
                                 let del_tip = locale
                                     .pick("移除该模型", "Remove model")
                                     .to_string();
@@ -1079,90 +1425,53 @@ pub fn render_model_pool_section(
                                     )),
                             );
 
+                            let group_cov = if is_heterogeneous && warn_tip.is_none() {
+                                let cov = compute_model_coverage(
+                                    &editor.sub_accounts,
+                                    &editor.sub_quotas,
+                                    &group_ids_del,
+                                );
+                                render_coverage_badge(
+                                    format!("cov_group_{}", idx),
+                                    &cov,
+                                    locale,
+                                    palette,
+                                )
+                            } else {
+                                None
+                            };
+
+                            let show_group_actions = is_hovered || is_group_copied;
                             let mut right_content = div()
+                                .h(px(20.0))
                                 .flex()
                                 .items_center()
                                 .gap(px(4.0))
                                 .flex_shrink_0();
 
-                            if let Some(wtip) = warn_tip {
-                                right_content = right_content.child(
-                                    div()
-                                        .id(SharedString::from(format!(
-                                            "group_warn_dot_{}",
-                                            idx
-                                        )))
-                                        .size(px(5.0))
-                                        .rounded_full()
-                                        .bg(palette.amber_text)
-                                        .tooltip(move |w, cx| {
-                                            render_compact_tooltip(&wtip, w, cx)
-                                        }),
-                                );
-                            }
-
-                            right_content = right_content.when(
-                                is_hovered || is_group_copied,
-                                |el| {
-                                    el.child(
+                            if !show_group_actions {
+                                if let Some(wtip) = warn_tip {
+                                    right_content = right_content.child(
                                         div()
                                             .id(SharedString::from(format!(
-                                                "btn_copy_group_{}",
+                                                "group_warn_dot_{}",
                                                 idx
                                             )))
-                                            .size(px(20.0))
-                                            .rounded(px(4.0))
-                                            .flex_shrink_0()
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .cursor_pointer()
-                                            .hover(move |s| s.bg(palette.secondary))
-                                            .when(needs_group_copy_tip, |btn| {
-                                                btn.tooltip(move |w, cx| {
-                                                    render_compact_tooltip(
-                                                        &group_tip_id,
-                                                        w,
-                                                        cx,
-                                                    )
-                                                })
-                                            })
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(move |this, _, _, cx| {
-                                                    cx.stop_propagation();
-                                                    this.copy_to_clipboard(
-                                                        group_copy_key.clone(),
-                                                        group_copy_val.clone(),
-                                                        cx,
-                                                    );
-                                                }),
-                                            )
-                                            .child(lucide_icon(
-                                                if is_group_copied {
-                                                    IconName::Check
-                                                } else {
-                                                    IconName::Copy
-                                                },
-                                                11.0,
-                                                if is_group_copied {
-                                                    palette.emerald_text
-                                                } else {
-                                                    palette.muted_foreground
-                                                },
-                                            )),
-                                    )
-                                },
-                            );
-
-                            if is_hovered {
-                                let del_tip = locale
-                                    .pick("移除该组模型", "Remove group")
-                                    .to_string();
+                                            .size(px(5.0))
+                                            .rounded_full()
+                                            .bg(palette.amber_text)
+                                            .tooltip(move |w, cx| {
+                                                render_compact_tooltip(&wtip, w, cx)
+                                            }),
+                                    );
+                                } else if let Some(badge) = group_cov {
+                                    right_content = right_content.child(badge);
+                                }
+                            } else {
                                 right_content = right_content.child(
                                     div()
                                         .id(SharedString::from(format!(
-                                            "btn_del_group_{}",
+                                            "btn_copy_group_{}",
                                             idx
                                         )))
                                         .size(px(20.0))
@@ -1172,26 +1481,80 @@ pub fn render_model_pool_section(
                                         .items_center()
                                         .justify_center()
                                         .cursor_pointer()
-                                        .hover(move |s| s.bg(palette.destructive_soft_bg))
-                                        .tooltip(move |w, cx| {
-                                            render_compact_tooltip(&del_tip, w, cx)
+                                        .hover(move |s| s.bg(palette.secondary))
+                                        .when(needs_group_copy_tip, |btn| {
+                                            btn.tooltip(move |w, cx| {
+                                                render_compact_tooltip(
+                                                    &group_tip_id,
+                                                    w,
+                                                    cx,
+                                                )
+                                            })
                                         })
                                         .on_mouse_down(
                                             MouseButton::Left,
                                             cx.listener(move |this, _, _, cx| {
                                                 cx.stop_propagation();
-                                                this.editor_delete_pool_models(
-                                                    group_ids_del.clone(),
+                                                this.copy_to_clipboard(
+                                                    group_copy_key.clone(),
+                                                    group_copy_val.clone(),
                                                     cx,
                                                 );
                                             }),
                                         )
                                         .child(lucide_icon(
-                                            IconName::Trash,
+                                            if is_group_copied {
+                                                IconName::Check
+                                            } else {
+                                                IconName::Copy
+                                            },
                                             11.0,
-                                            palette.muted_foreground,
+                                            if is_group_copied {
+                                                palette.emerald_text
+                                            } else {
+                                                palette.muted_foreground
+                                            },
                                         )),
                                 );
+
+                                if !is_subscription && is_hovered {
+                                    let del_tip = locale
+                                        .pick("移除该组模型", "Remove group")
+                                        .to_string();
+                                    right_content = right_content.child(
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "btn_del_group_{}",
+                                                idx
+                                            )))
+                                            .size(px(20.0))
+                                            .rounded(px(4.0))
+                                            .flex_shrink_0()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .cursor_pointer()
+                                            .hover(move |s| s.bg(palette.destructive_soft_bg))
+                                            .tooltip(move |w, cx| {
+                                                render_compact_tooltip(&del_tip, w, cx)
+                                            })
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.editor_delete_pool_models(
+                                                        group_ids_del.clone(),
+                                                        cx,
+                                                    );
+                                                }),
+                                            )
+                                            .child(lucide_icon(
+                                                IconName::Trash,
+                                                11.0,
+                                                palette.muted_foreground,
+                                            )),
+                                    );
+                                }
                             }
 
                             scroll_list = scroll_list.child(
@@ -1401,34 +1764,37 @@ pub fn render_model_pool_section(
 
                     scroll_list.into_any_element()
                 })
-                // 2.4 底部手动添加自定义模型栏
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.0))
-                        .px(px(6.0))
-                        .py(px(5.0))
-                        .border_t_1()
-                        .border_color(palette.border_subtle)
-                        .bg(palette.muted_subtle)
-                        .child(
-                            div().flex_1().min_w_0().child(
-                                NativeTextInput::new(&editor.custom_model_input, palette)
-                                    .compact()
-                                    .cleanable(true)
-                                    .render(window, cx),
+                // 2.3 底部手动添加自定义模型栏（仅非订阅模式显示）
+                .when(!is_subscription, |card| {
+                    card.child(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .px(px(6.0))
+                            .py(px(5.0))
+                            .border_t_1()
+                            .border_color(palette.border_subtle)
+                            .bg(palette.muted_subtle)
+                            .child(
+                                div().flex_1().min_w_0().child(
+                                    NativeTextInput::new(&editor.custom_model_input, palette)
+                                        .compact()
+                                        .cleanable(true)
+                                        .render(window, cx),
+                                ),
+                            )
+                            .child(
+                                NativeButton::new(locale.pick("添加", "Add"), palette)
+                                    .outline()
+                                    .sm()
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.editor_add_custom_model(window, cx);
+                                    })),
                             ),
-                        )
-                        .child(
-                            NativeButton::new(locale.pick("添加", "Add"), palette)
-                                .outline()
-                                .sm()
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.editor_add_custom_model(window, cx);
-                                })),
-                        ),
-                ),
+                    )
+                }),
         )
 }
 

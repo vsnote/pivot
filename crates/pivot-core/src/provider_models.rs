@@ -2,7 +2,13 @@ use crate::db::{presets, Provider};
 use reqwest::{redirect::Policy, Url};
 use serde_json::Value;
 use std::collections::BTreeSet;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone)]
+pub struct EndpointProbeResult {
+    pub latency_ms: i64,
+    pub models: Option<Vec<String>>,
+}
 
 pub fn validate_base_url(value: &str) -> Result<Url, String> {
     let url = Url::parse(value.trim()).map_err(|_| "请输入有效的接口地址".to_string())?;
@@ -30,7 +36,9 @@ pub fn validate_base_url(value: &str) -> Result<Url, String> {
 }
 
 fn validate_protocol(protocol: &str) -> Result<(), String> {
-    if !["openai", "anthropic", "gemini", "openrouter", "ollama", "chatgpt"].contains(&protocol) {
+    if !["openai", "anthropic", "gemini", "openrouter", "ollama", "chatgpt", "grok"]
+        .contains(&protocol)
+    {
         return Err("不支持的服务商协议".into());
     }
     Ok(())
@@ -44,17 +52,20 @@ pub fn validate_provider(provider: &mut Provider) -> Result<(), String> {
     validate_protocol(&provider.protocol)?;
     validate_base_url(&provider.base_url)?;
     provider.base_url = provider.base_url.trim().trim_end_matches('/').to_string();
-    if let Some(id) = &provider.preset_id {
-        let preset = presets::get_default_presets()
+    if let Some(id) = provider.preset_id.clone() {
+        match presets::get_default_presets()
             .into_iter()
-            .find(|p| &p.id == id)
-            .ok_or("预设不存在，请改为自定义配置")?;
-        let editable_url =
-            preset.category == "开源 / 本地部署" || preset.base_url.contains("YOUR_ACCOUNT_ID") || preset.id == "opencode";
-        if provider.protocol != preset.protocol
-            || (!editable_url && provider.base_url != preset.base_url.trim_end_matches('/'))
+            .find(|p| p.id == id)
         {
-            return Err("预设的协议和接口地址不能修改，请改为自定义配置".into());
+            Some(preset) => {
+                if provider.protocol != preset.protocol {
+                    return Err("预设的协议不能修改，请改为自定义配置".into());
+                }
+            }
+            None => {
+                // 历史已移除预设自动平滑降级为自定义配置，确保老用户编辑保存不被阻断
+                provider.preset_id = None;
+            }
         }
     }
     let mut seen = BTreeSet::new();
@@ -91,7 +102,7 @@ pub fn validate_provider(provider: &mut Provider) -> Result<(), String> {
     Ok(())
 }
 
-fn models_url(protocol: &str, base: &str) -> Result<Url, String> {
+pub(crate) fn models_url(protocol: &str, base: &str) -> Result<Url, String> {
     validate_protocol(protocol)?;
     let mut url = validate_base_url(base)?;
     let path = url.path().trim_end_matches('/');
@@ -202,43 +213,97 @@ fn parse_page(protocol: &str, body: &Value) -> Result<(Vec<String>, Option<Strin
     Ok((models, next))
 }
 
-pub async fn fetch_models(
+pub fn is_non_chat_model_id(id: &str) -> bool {
+    let lower = id.trim().to_ascii_lowercase();
+    let tail = lower.rsplit('/').next().unwrap_or(&lower);
+    const KEYWORDS: &[&str] = &[
+        "embedding",
+        "-embed",
+        "_embed",
+        "bge-",
+        "whisper",
+        "tts",
+        "moderation",
+        "transcribe",
+        "rerank",
+        "babbage",
+        "davinci",
+        "audio-preview",
+        "realtime-preview",
+        "gpt-live",
+        "imagine-video",
+        "sora",
+        "veo",
+        "dall-e",
+    ];
+    KEYWORDS
+        .iter()
+        .any(|kw| lower.contains(kw) || tail.contains(kw))
+}
+
+fn filter_chat_models(raw: Vec<String>) -> Vec<String> {
+    let filtered: Vec<String> = raw
+        .iter()
+        .filter(|id| !is_non_chat_model_id(id))
+        .cloned()
+        .collect();
+    if filtered.is_empty() {
+        raw
+    } else {
+        filtered
+    }
+}
+
+pub(crate) fn apply_models_request_headers(
+    mut request: reqwest::RequestBuilder,
+    protocol: &str,
+    api_key: &str,
+) -> reqwest::RequestBuilder {
+    let key = api_key.trim();
+    if protocol == "anthropic" {
+        request = request
+            .header("anthropic-version", "2023-06-01")
+            .query(&[("limit", "1000")]);
+        if !key.is_empty() {
+            request = request.header("x-api-key", key).bearer_auth(key);
+        }
+    } else if protocol == "gemini" {
+        request = request.query(&[("pageSize", "1000")]);
+        if !key.is_empty() {
+            request = request.header("x-goog-api-key", key);
+        }
+    } else if !key.is_empty() {
+        request = request.bearer_auth(key);
+    }
+    request
+}
+
+async fn fetch_models_internal(
     protocol: &str,
     base_url: &str,
     api_key: &str,
-) -> Result<Vec<String>, String> {
+    per_request_timeout: Duration,
+    total_timeout: Duration,
+    allow_non_model_2xx: bool,
+) -> Result<EndpointProbeResult, String> {
     let url = models_url(protocol, base_url)?;
     // Never forward a draft credential to a redirected host. Avoid echoing request URLs or bodies in errors.
     let default_ua = format!("Pivot/{} ({})", env!("CARGO_PKG_VERSION"), std::env::consts::OS);
     let client = reqwest::Client::builder()
         .user_agent(default_ua)
         .redirect(Policy::none())
-        .timeout(Duration::from_secs(15))
+        .timeout(per_request_timeout)
         .build()
         .map_err(|_| "无法创建模型请求")?;
-    tokio::time::timeout(Duration::from_secs(30), async {
+
+    tokio::time::timeout(total_timeout, async {
         let mut models = BTreeSet::new();
         let mut cursor: Option<String> = None;
         let mut visited = BTreeSet::new();
-        for _ in 0..100 {
-            let mut request = client.get(url.clone());
-            if protocol == "anthropic" {
-                request = request
-                    .header("anthropic-version", "2023-06-01")
-                    .query(&[("limit", "1000")]);
-                if !api_key.trim().is_empty() {
-                    let key = api_key.trim();
-                    request = request.header("x-api-key", key);
-                    request = request.bearer_auth(key);
-                }
-            } else if protocol == "gemini" {
-                request = request.query(&[("pageSize", "1000")]);
-                if !api_key.trim().is_empty() {
-                    request = request.header("x-goog-api-key", api_key.trim());
-                }
-            } else if !api_key.trim().is_empty() {
-                request = request.bearer_auth(api_key.trim());
-            }
+        let mut first_latency_ms: Option<i64> = None;
+
+        for page_idx in 0..100 {
+            let mut request = apply_models_request_headers(client.get(url.clone()), protocol, api_key);
             if let Some(next) = &cursor {
                 request = request.query(&[(
                     if protocol == "gemini" {
@@ -249,6 +314,8 @@ pub async fn fetch_models(
                     next,
                 )]);
             }
+
+            let req_start = Instant::now();
             let mut response = request.send().await.map_err(|e| {
                 if e.is_timeout() {
                     "获取模型超时，请重试"
@@ -256,6 +323,10 @@ pub async fn fetch_models(
                     "无法连接服务商，请检查地址、网络和密钥格式"
                 }
             })?;
+            if first_latency_ms.is_none() {
+                first_latency_ms = Some((req_start.elapsed().as_millis() as i64).max(1));
+            }
+
             match response.status().as_u16() {
                 200..=299 => {}
                 401 | 403 => return Err("认证失败或没有模型列表权限，请检查 API 密钥".into()),
@@ -266,6 +337,7 @@ pub async fn fetch_models(
                 300..=399 => return Err("接口返回重定向，请直接填写最终服务地址后重试".into()),
                 code => return Err(format!("服务商获取模型失败（HTTP {code}）")),
             }
+
             let mut bytes = Vec::new();
             while let Some(chunk) = response.chunk().await.map_err(|_| "读取模型列表失败")?
             {
@@ -274,12 +346,38 @@ pub async fn fetch_models(
                 }
                 bytes.extend_from_slice(&chunk);
             }
-            let body: Value =
-                serde_json::from_slice(&bytes).map_err(|_| "服务商返回了无法识别的模型列表")?;
-            let (page, next) = parse_page(protocol, &body)?;
+
+            let body: Value = match serde_json::from_slice(&bytes) {
+                Ok(v) => v,
+                Err(_) if allow_non_model_2xx && page_idx == 0 => {
+                    return Ok(EndpointProbeResult {
+                        latency_ms: first_latency_ms.unwrap_or(1),
+                        models: None,
+                    });
+                }
+                Err(_) => return Err("服务商返回了无法识别的模型列表".into()),
+            };
+
+            let (page, next) = match parse_page(protocol, &body) {
+                Ok(parsed) => parsed,
+                Err(_) if allow_non_model_2xx && page_idx == 0 => {
+                    return Ok(EndpointProbeResult {
+                        latency_ms: first_latency_ms.unwrap_or(1),
+                        models: None,
+                    });
+                }
+                Err(err) => return Err(err),
+            };
+
             models.extend(page);
             match next {
-                None => return Ok(models.into_iter().collect()),
+                None => {
+                    let filtered = filter_chat_models(models.into_iter().collect());
+                    return Ok(EndpointProbeResult {
+                        latency_ms: first_latency_ms.unwrap_or(1),
+                        models: Some(filtered),
+                    });
+                }
                 Some(next) if visited.insert(next.clone()) => cursor = Some(next),
                 Some(_) => return Err("服务商返回了重复的分页信息，请稍后重试".into()),
             }
@@ -288,6 +386,39 @@ pub async fn fetch_models(
     })
     .await
     .map_err(|_| "获取模型超时，请重试".to_string())?
+}
+
+pub async fn fetch_models(
+    protocol: &str,
+    base_url: &str,
+    api_key: &str,
+) -> Result<Vec<String>, String> {
+    let res = fetch_models_internal(
+        protocol,
+        base_url,
+        api_key,
+        Duration::from_secs(15),
+        Duration::from_secs(30),
+        false,
+    )
+    .await?;
+    res.models.ok_or_else(|| "服务商未返回兼容的模型列表".to_string())
+}
+
+pub async fn probe_endpoint(
+    protocol: &str,
+    base_url: &str,
+    api_key: &str,
+) -> Result<EndpointProbeResult, String> {
+    fetch_models_internal(
+        protocol,
+        base_url,
+        api_key,
+        Duration::from_secs(10),
+        Duration::from_secs(20),
+        true,
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -398,7 +529,7 @@ mod tests {
     }
 
     #[test]
-    fn preset_fields_are_locked_and_credentials_are_normalized() {
+    fn preset_protocol_is_locked_url_editable_and_deleted_preset_falls_back() {
         let mut provider: Provider = serde_json::from_value(json!({
             "id":"prov-test", "presetId":"openai", "name":"Test", "protocol":"openai",
             "baseUrl":"https://api.openai.com/v1", "apiKeys":[" test ","test"], "models":["org/model:tag"],
@@ -408,12 +539,25 @@ mod tests {
         assert_eq!(provider.api_keys, ["test"]);
         assert!(!provider.enabled);
         assert_eq!(provider.timeout_secs, 180);
+
+        // 允许预设覆盖 base_url（如国内分站 / Coding Plan / 反代）
         provider.base_url = "https://other.example/v1".into();
+        validate_provider(&mut provider).unwrap();
+        assert_eq!(provider.preset_id.as_deref(), Some("openai"));
+
+        // 预设仍锁定 protocol
+        provider.protocol = "anthropic".into();
         assert!(validate_provider(&mut provider)
             .unwrap_err()
             .contains("自定义"));
         provider.preset_id = None;
         validate_provider(&mut provider).unwrap();
+
+        // 历史已移除的预设 ID 自动平滑降级为自定义配置，不阻塞保存
+        provider.preset_id = Some("lingyiwanwu".into());
+        validate_provider(&mut provider).unwrap();
+        assert_eq!(provider.preset_id, None);
+
         provider.models = vec!["one,two".into()];
         assert!(validate_provider(&mut provider).is_err());
 
@@ -423,6 +567,87 @@ mod tests {
             "enabled":true, "priority":10, "weight":1, "timeoutSecs":60
         })).unwrap();
         validate_provider(&mut chatgpt_prov).unwrap();
+
+        let mut grok_prov: Provider = serde_json::from_value(json!({
+            "id":"prov-grok", "presetId":"grok_subscription", "name":"Grok", "protocol":"grok",
+            "baseUrl":"https://cli-chat-proxy.grok.com/v1", "apiKeys":[], "models":["grok-4.7"],
+            "enabled":true, "priority":10, "weight":1, "timeoutSecs":60
+        })).unwrap();
+        validate_provider(&mut grok_prov).unwrap();
+    }
+
+    #[test]
+    fn non_chat_model_filtering_keeps_chat_and_image_models() {
+        let raw = vec![
+            "claude-haiku-5-5".to_string(),
+            "deepseek-v4-pro".to_string(),
+            "gpt-image-2.5-sunburst".to_string(),
+            "text-embedding-3-small".to_string(),
+            "qwen3-embedding-8b".to_string(),
+            "codestral-embed".to_string(),
+            "whisper-1".to_string(),
+            "gpt-transcribe".to_string(),
+            "bge-m3".to_string(),
+        ];
+        assert_eq!(
+            filter_chat_models(raw),
+            vec!["claude-haiku-5-5", "deepseek-v4-pro", "gpt-image-2.5-sunburst"]
+        );
+
+        // 若全部模型命中过滤词（纯自定义场景），保留原列表不滤空
+        let only_embed = vec!["text-embedding-3-small".to_string()];
+        assert_eq!(filter_chat_models(only_embed.clone()), only_embed);
+    }
+
+    #[tokio::test]
+    async fn probe_endpoint_checks_status_and_extracts_models() {
+        let app = Router::new()
+            .route(
+                "/ok/v1/models",
+                get(|| async { Json(json!({"data":[{"id":"gpt-5"},{"id":"text-embedding-3-small"}]})) }),
+            )
+            .route(
+                "/non_models/v1/models",
+                get(|| async { Json(json!({"status": "healthy"})) }),
+            )
+            .route(
+                "/denied/v1/models",
+                get(|| async { (StatusCode::UNAUTHORIZED, "bad key") }),
+            )
+            .route(
+                "/missing/v1/models",
+                get(|| async { (StatusCode::NOT_FOUND, "not found") }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let ok_res = probe_endpoint("openai", &format!("{base}/ok/v1"), "k")
+            .await
+            .unwrap();
+        assert!(ok_res.latency_ms >= 1);
+        assert_eq!(ok_res.models, Some(vec!["gpt-5".to_string()]));
+
+        let non_model_res = probe_endpoint("openai", &format!("{base}/non_models/v1"), "k")
+            .await
+            .unwrap();
+        assert!(non_model_res.latency_ms >= 1);
+        assert_eq!(non_model_res.models, None);
+
+        let denied = probe_endpoint("openai", &format!("{base}/denied/v1"), "k")
+            .await
+            .unwrap_err();
+        assert!(denied.contains("认证失败"));
+
+        let missing = probe_endpoint("openai", &format!("{base}/missing/v1"), "k")
+            .await
+            .unwrap_err();
+        assert!(missing.contains("不支持"));
+
+        server.abort();
     }
 
     #[test]

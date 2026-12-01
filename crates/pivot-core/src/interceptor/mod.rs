@@ -2639,10 +2639,17 @@ pub fn resolve_model_context_window(model_name: &str) -> (u64, u64) {
         || name.starts_with("glm-5.3")
         || name.starts_with("glm-5-2")
         || name.starts_with("glm-5-3")
-        || name.starts_with("grok-4.20")
         || name.starts_with("grok-4.3")
     {
         (1_000_000, 1_000_000)
+    } else if name.starts_with("grok-4.20") {
+        (2_000_000, 2_000_000)
+    } else if name.starts_with("grok-4.5") || name.starts_with("grok-4.6") || name.starts_with("grok-4.7") {
+        (500_000, 500_000)
+    } else if name.starts_with("grok-build") {
+        (256_000, 256_000)
+    } else if name.starts_with("grok-composer") {
+        (200_000, 200_000)
     } else if name.starts_with("kimi-k3")
         || name.starts_with("mistral-large-4")
         || name.contains("llama-4")
@@ -3356,6 +3363,54 @@ pub fn resolve_model_reasoning_spec(model_name: &str) -> (Vec<Value>, &'static s
             ],
             if name.contains("sol") { "low" } else { "medium" },
         );
+    }
+
+    // 2.5 Grok Models (grok-4.6/4.7 支持 low/medium/high/xhigh, grok-4.3 支持 none..high, composer/build/non-reasoning 不调节思考)
+    if name.starts_with("grok-") {
+        if name.starts_with("grok-composer")
+            || name.starts_with("grok-build")
+            || name.contains("non-reasoning")
+        {
+            return (
+                vec![json!({ "description": "Default", "effort": "none" })],
+                "none",
+            );
+        }
+        if name.starts_with("grok-4.7") || name.starts_with("grok-4.6") {
+            return (
+                vec![
+                    json!({ "description": "Low Thinking", "effort": "low" }),
+                    json!({ "description": "Medium Thinking", "effort": "medium" }),
+                    json!({ "description": "High Thinking", "effort": "high" }),
+                    json!({ "description": "Extra High Thinking", "effort": "xhigh" }),
+                ],
+                "medium",
+            );
+        }
+        if name.starts_with("grok-4.3") {
+            return (
+                vec![
+                    json!({ "description": "Disable Thinking", "effort": "none" }),
+                    json!({ "description": "Low Thinking", "effort": "low" }),
+                    json!({ "description": "Medium Thinking", "effort": "medium" }),
+                    json!({ "description": "High Thinking", "effort": "high" }),
+                ],
+                "medium",
+            );
+        }
+        if name.starts_with("grok-4.5")
+            || name.starts_with("grok-4.20-multi-agent")
+            || name.starts_with("grok-3-mini")
+        {
+            return (
+                vec![
+                    json!({ "description": "Low Thinking", "effort": "low" }),
+                    json!({ "description": "Medium Thinking", "effort": "medium" }),
+                    json!({ "description": "High Thinking", "effort": "high" }),
+                ],
+                "medium",
+            );
+        }
     }
 
     // 3. Claude Extended Thinking (Claude 3.7 Sonnet, Claude 4.x, or explicitly named thinking)

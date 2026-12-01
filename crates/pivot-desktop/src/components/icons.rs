@@ -21,6 +21,8 @@ icon_assets!(
     ExtraIcons,
     [
         Activity,
+        ChevronLeft,
+        ChevronRight,
         CircleQuestionMark,
         CodeXml,
         Download,
@@ -184,6 +186,11 @@ const RAW_BRAND_SVGS: &[RawBrandSvg] = &[
         body: r#"<path d="M6.469 8.776L16.512 23h-4.464L2.005 8.776H6.47zm-.004 7.9l2.233 3.164L6.467 23H2l4.465-6.324zM22 2.582V23h-3.659V7.764L22 2.582zM22 1l-9.952 14.095-2.233-3.163L17.533 1H22z"/>"#,
     },
     RawBrandSvg {
+        key: "grok",
+        view_box: "0 0 33 33",
+        body: r#"<path d="m13.237 21.04 11.082-8.19c.543-.4 1.32-.244 1.578.38 1.363 3.288.754 7.241-1.957 9.955-2.71 2.714-6.482 3.31-9.93 1.954l-3.765 1.745c5.401 3.697 11.96 2.782 16.059-1.324 3.251-3.255 4.258-7.692 3.317-11.693l.008.009c-1.365-5.878.336-8.227 3.82-13.031q.123-.17.247-.345l-4.585 4.59v-.014L13.234 21.044M10.95 23.031c-3.877-3.707-3.208-9.446.1-12.755 2.446-2.449 6.454-3.448 9.952-1.979L24.76 6.56c-.677-.49-1.545-1.017-2.54-1.387A12.465 12.465 0 0 0 8.675 7.901c-3.519 3.523-4.625 8.94-2.725 13.561 1.42 3.454-.907 5.898-3.251 8.364-.83.874-1.664 1.749-2.335 2.674l10.583-9.466"/>"#,
+    },
+    RawBrandSvg {
         key: "novita",
         view_box: "0 0 24 24",
         body: r##"<path clip-rule="evenodd" d="M9.167 4.17v5.665L0 19.003h9.167v-5.666l5.666 5.666H24L9.167 4.17z" fill="#23D57C" fill-rule="evenodd"/>"##,
@@ -300,7 +307,7 @@ fn lookup_alias(key: &str) -> Option<&'static str> {
         "siliconcloud" => Some("siliconflow"),
         "kimi" => Some("moonshot"),
         "zeroone" | "yi" | "lingyiwanwu" => Some("01ai"),
-        "grok" => Some("xai"),
+        "grok_subscription" => Some("grok"),
         "workersai" | "cloudflare_ai" => Some("cloudflare"),
         "github_models" => Some("github"),
         "opencode_go" | "opencode_zen" => Some("opencode"),
@@ -414,7 +421,10 @@ pub fn detect_provider_brand(
     if n.contains("fireworks") {
         return "fireworks";
     }
-    if n.contains("xai") || n.contains("grok") {
+    if n.contains("grok") || p == "grok" {
+        return "grok";
+    }
+    if n.contains("xai") {
         return "xai";
     }
     if n.contains("novita") {
@@ -635,6 +645,8 @@ mod tests {
             IconName::Activity,
             IconName::Check,
             IconName::ChevronDown,
+            IconName::ChevronLeft,
+            IconName::ChevronRight,
             IconName::ChevronUp,
             IconName::CircleAlert,
             IconName::CircleCheck,
@@ -668,5 +680,18 @@ mod tests {
             let bytes = loaded.unwrap_or_else(|| panic!("missing embedded icon: {}", path));
             assert!(!bytes.is_empty(), "empty svg payload for {}", path);
         }
+    }
+
+    #[::core::prelude::v1::test]
+    fn grok_and_xai_brand_icons_rasterize_independently() {
+        assert_eq!(detect_provider_brand("Grok", Some("grok"), Some("grok")), "grok");
+        assert_eq!(
+            detect_provider_brand("Grok", Some("grok"), Some("grok_subscription")),
+            "grok"
+        );
+        assert_eq!(detect_provider_brand("xAI", Some("openai"), Some("xai")), "xai");
+        assert!(get_brand_render_image("grok", false).is_some());
+        assert!(get_brand_render_image("grok", true).is_some());
+        assert!(get_brand_render_image("xai", false).is_some());
     }
 }

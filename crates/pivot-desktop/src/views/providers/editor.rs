@@ -1,11 +1,13 @@
-use crate::components::button::NativeButton;
+use crate::components::button::{render_segmented_tabs, NativeButton, SegmentedTabsSize};
 use crate::components::icons::{lucide_icon, lucide_spinner, render_brand_avatar};
 use crate::components::text_input::NativeTextInput;
 use crate::i18n::{protocol_label, Locale};
 use crate::theme::ThemePalette;
 use crate::views::providers::list::is_subscription_provider;
 use crate::views::providers::model_pool::render_model_pool_section;
-use crate::views::providers::subscription::render_subscription_section;
+use crate::views::providers::subscription::{
+    count_unsupported_selected_models, render_subscription_section,
+};
 use crate::{ActiveTab, PivotApp};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{InputEvent, InputState};
@@ -13,14 +15,28 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use pivot_core::db::presets::Preset;
 use pivot_core::db::{Provider, SubscriptionAccount};
+use pivot_core::model_catalog::collapse_provider_models;
 use pivot_core::oauth::AccountQuota;
 use std::collections::{HashMap, HashSet};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EditorTab {
+    Config,
+    Models,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ModelFilterTab {
     All,
     Selected,
-    Unselected,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum ModelAccountFilter {
+    #[default]
+    AllAccounts,
+    CommonOnly,
+    Account(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,6 +58,7 @@ pub struct EditorBaseline {
 pub struct ProviderEditorState {
     pub is_new: bool,
     pub choosing_preset: bool,
+    pub active_tab: EditorTab,
     pub editing_provider: Option<Provider>,
     pub selected_preset: Option<Preset>,
     pub provider_id: String,
@@ -70,8 +87,13 @@ pub struct ProviderEditorState {
     pub selected_models: Vec<String>,
     pub upstream_models: Option<Vec<String>>,
     pub model_filter: ModelFilterTab,
+    pub model_account_filter: ModelAccountFilter,
+    pub account_filter_picker_open: bool,
+    pub preset_scroll_handle: ScrollHandle,
+    pub config_scroll_handle: ScrollHandle,
     pub pool_scroll_handle: ScrollHandle,
     pub fetching_models: bool,
+    pub fetch_seq: u64,
     pub hovered_pool_model: Option<String>,
     pub expanded_pool_groups: HashSet<String>,
 
@@ -103,7 +125,9 @@ pub fn is_subscription_preset(preset: &Preset) -> bool {
     preset.auth_type.as_deref() == Some("subscription_pool")
         || preset.id == "antigravity"
         || preset.id == "chatgpt_subscription"
+        || preset.id == "grok_subscription"
         || preset.protocol == "chatgpt"
+        || preset.protocol == "grok"
 }
 
 fn default_base_url_for_protocol(protocol: &str) -> &'static str {
@@ -113,6 +137,7 @@ fn default_base_url_for_protocol(protocol: &str) -> &'static str {
         "openrouter" => "https://openrouter.ai/api/v1",
         "ollama" => "http://127.0.0.1:11434/v1",
         "chatgpt" => "https://chatgpt.com/backend-api/codex",
+        "grok" => "https://cli-chat-proxy.grok.com/v1",
         _ => "https://api.openai.com/v1",
     }
 }
@@ -253,6 +278,11 @@ impl ProviderEditorState {
                 .preset_id
                 .as_deref()
                 .and_then(|pid| presets.iter().find(|pr| pr.id == pid).cloned());
+            let effective_preset_id = if matched_preset.is_some() {
+                p.preset_id.clone()
+            } else {
+                None
+            };
 
             let name_val = p.name.clone();
             let base_url_val = p.base_url.clone();
@@ -313,14 +343,13 @@ impl ProviderEditorState {
             }
 
             let saved_pool = saved_pools.get(&p.id).cloned().unwrap_or_default();
-            let preset_defaults = matched_preset
-                .as_ref()
-                .map(|pr| pr.default_models.clone())
-                .unwrap_or_default();
-            let merged_pool = merge_unique_models(
-                &p.models,
-                &merge_unique_models(&saved_pool, &preset_defaults),
-            );
+            let mut merged_pool = merge_unique_models(&saved_pool, &p.models);
+            if p.preset_id.as_deref() == Some("antigravity")
+                || (p.auth_type.as_deref() == Some("subscription_pool")
+                    && !matches!(p.protocol.as_str(), "chatgpt" | "grok"))
+            {
+                pivot_core::oauth::sort_antigravity_models(&mut merged_pool);
+            }
             let selected_models = p.models.clone();
 
             let clean_keys: Vec<String> = p
@@ -341,9 +370,10 @@ impl ProviderEditorState {
             Self {
                 is_new: false,
                 choosing_preset: false,
+                active_tab: EditorTab::Config,
                 selected_preset: matched_preset,
                 provider_id: p.id.clone(),
-                preset_id: p.preset_id.clone(),
+                preset_id: effective_preset_id,
                 auth_type: p.auth_type.clone(),
                 protocol: p.protocol.clone(),
                 editing_provider: Some(p),
@@ -365,8 +395,13 @@ impl ProviderEditorState {
                 selected_models,
                 upstream_models: None,
                 model_filter: ModelFilterTab::All,
+                model_account_filter: ModelAccountFilter::AllAccounts,
+                account_filter_picker_open: false,
+                preset_scroll_handle: ScrollHandle::new(),
+                config_scroll_handle: ScrollHandle::new(),
                 pool_scroll_handle: ScrollHandle::new(),
                 fetching_models: false,
+                fetch_seq: 0,
                 hovered_pool_model: None,
                 expanded_pool_groups: HashSet::new(),
                 sub_accounts,
@@ -431,6 +466,7 @@ impl ProviderEditorState {
             Self {
                 is_new: true,
                 choosing_preset: true,
+                active_tab: EditorTab::Config,
                 editing_provider: None,
                 selected_preset: None,
                 provider_id: uuid::Uuid::new_v4().to_string(),
@@ -455,8 +491,13 @@ impl ProviderEditorState {
                 selected_models: Vec::new(),
                 upstream_models: None,
                 model_filter: ModelFilterTab::All,
+                model_account_filter: ModelAccountFilter::AllAccounts,
+                account_filter_picker_open: false,
+                preset_scroll_handle: ScrollHandle::new(),
+                config_scroll_handle: ScrollHandle::new(),
                 pool_scroll_handle: ScrollHandle::new(),
                 fetching_models: false,
+                fetch_seq: 0,
                 hovered_pool_model: None,
                 expanded_pool_groups: HashSet::new(),
                 sub_accounts: Vec::new(),
@@ -476,16 +517,49 @@ impl ProviderEditorState {
     pub fn apply_preset(
         &mut self,
         preset: Option<Preset>,
-        saved_pools: &HashMap<String, Vec<String>>,
+        _saved_pools: &HashMap<String, Vec<String>>,
         window: &mut Window,
         cx: &mut Context<PivotApp>,
     ) {
         self.choosing_preset = false;
+        self.active_tab = EditorTab::Config;
+        self.provider_id = uuid::Uuid::new_v4().to_string();
+        self.fetch_seq = self.fetch_seq.wrapping_add(1);
         self.error_msg = None;
         self.endpoint_latency = None;
         self.endpoint_error = None;
+        self.testing_endpoint = false;
+        self.fetching_models = false;
+        self.upstream_models = None;
+        self.model_filter = ModelFilterTab::All;
+        self.model_account_filter = ModelAccountFilter::AllAccounts;
+        self.account_filter_picker_open = false;
+        self.hovered_pool_model = None;
+        self.show_key_hint = false;
+        self.auto_saved = false;
         self.protocol_picker_open = false;
         self.expanded_pool_groups.clear();
+        self.model_pool.clear();
+        self.selected_models.clear();
+
+        self.model_search_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.custom_model_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+
+        let masked = !self.show_keys;
+        let fresh_key = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("sk-...")
+                .masked(masked)
+        });
+        cx.subscribe_in(&fresh_key, window, |_this, _, event: &InputEvent, _, cx| {
+            if matches!(event, InputEvent::Change) {
+                cx.notify();
+            }
+        })
+        .detach();
+        self.key_inputs = vec![fresh_key];
 
         if let Some(pr) = preset {
             let clean_name = clean_preset_name(&pr.name);
@@ -502,17 +576,6 @@ impl ProviderEditorState {
             } else {
                 pr.auth_type.clone()
             };
-
-            let cached = saved_pools.get(&self.provider_id).cloned().unwrap_or_default();
-            let pool = merge_unique_models(&pr.default_models, &cached);
-            let selected = if is_subscription_preset(&pr) {
-                Vec::new()
-            } else {
-                pr.default_models.clone()
-            };
-
-            self.model_pool = pool;
-            self.selected_models = selected.clone();
             self.selected_preset = Some(pr.clone());
 
             self.baseline = EditorBaseline {
@@ -520,7 +583,7 @@ impl ProviderEditorState {
                 protocol: pr.protocol,
                 base_url: normalize_url_cmp(&pr.base_url),
                 api_keys: Vec::new(),
-                models: normalize_models_cmp(&selected),
+                models: Vec::new(),
             };
         } else {
             self.selected_preset = None;
@@ -532,8 +595,6 @@ impl ProviderEditorState {
                 .update(cx, |s, cx| s.set_value("", window, cx));
             self.base_url_input
                 .update(cx, |s, cx| s.set_value(default_url.clone(), window, cx));
-            self.model_pool.clear();
-            self.selected_models.clear();
 
             self.baseline = EditorBaseline {
                 name: String::new(),
@@ -549,16 +610,13 @@ impl ProviderEditorState {
         self.auth_type.as_deref() == Some("subscription_pool")
             || self.preset_id.as_deref() == Some("antigravity")
             || self.preset_id.as_deref() == Some("chatgpt_subscription")
+            || self.preset_id.as_deref() == Some("grok_subscription")
             || self.protocol == "chatgpt"
+            || self.protocol == "grok"
     }
 
     pub fn can_edit_base_url(&self) -> bool {
-        let Some(ref pr) = self.selected_preset else {
-            return true;
-        };
-        pr.category.contains("本地")
-            || pr.base_url.contains("YOUR_ACCOUNT_ID")
-            || pr.id == "opencode"
+        true
     }
 
     pub fn collect_api_keys(&self, cx: &App) -> Vec<String> {
@@ -608,6 +666,10 @@ impl ProviderEditorState {
                 || self.protocol == "chatgpt"
             {
                 "ChatGPT".to_string()
+            } else if self.preset_id.as_deref() == Some("grok_subscription")
+                || self.protocol == "grok"
+            {
+                "Grok".to_string()
             } else {
                 "Antigravity".to_string()
             }
@@ -733,24 +795,288 @@ pub fn render_provider_editor(
     let is_sub = editor.is_subscription_mode();
     let is_existing = !editor.is_new || editor.editing_provider.is_some();
 
+    let raw_name = editor.name_input.read(cx).value().trim().to_string();
+    let header_title = if !raw_name.is_empty() {
+        raw_name
+    } else if is_sub {
+        if editor.preset_id.as_deref() == Some("chatgpt_subscription") || editor.protocol == "chatgpt"
+        {
+            "ChatGPT".to_string()
+        } else if editor.preset_id.as_deref() == Some("grok_subscription")
+            || editor.protocol == "grok"
+        {
+            "Grok".to_string()
+        } else {
+            "Antigravity".to_string()
+        }
+    } else if let Some(ref pr) = editor.selected_preset {
+        clean_preset_name(&pr.name)
+    } else {
+        locale.pick("自定义服务商", "Custom Provider").to_string()
+    };
+
+    let header_icon_key = editor
+        .preset_id
+        .as_deref()
+        .or_else(|| editor.selected_preset.as_ref().and_then(|p| p.icon.as_deref()));
+
+    let logical_pool = collapse_provider_models(&editor.model_pool);
+    let total_pool = logical_pool.len();
+    let selected_set: HashSet<&str> = editor.selected_models.iter().map(|s| s.as_str()).collect();
+    let selected_count = logical_pool
+        .iter()
+        .filter(|entry| entry.raw_ids.iter().any(|id| selected_set.contains(id.as_str())))
+        .count();
+
+    let config_tab_label = if is_sub {
+        if editor.sub_accounts.is_empty() {
+            locale.pick("账号", "Accounts").to_string()
+        } else {
+            format!("{} ({})", locale.pick("账号", "Accounts"), editor.sub_accounts.len())
+        }
+    } else {
+        locale.pick("配置", "Config").to_string()
+    };
+
+    let models_tab_label = if selected_count > 0 {
+        format!("{} ({})", locale.pick("模型", "Models"), selected_count)
+    } else if total_pool > 0 {
+        format!("{} (0/{})", locale.pick("模型", "Models"), total_pool)
+    } else {
+        locale.pick("模型", "Models").to_string()
+    };
+
+    let unsupported_selected = if is_sub {
+        count_unsupported_selected_models(&editor.sub_accounts, &editor.selected_models)
+    } else {
+        0
+    };
+
+    let app_entity = cx.entity();
+
+    let main_content: AnyElement = match editor.active_tab {
+        EditorTab::Config => {
+            let show_model_hint_banner =
+                !is_sub && editor.selected_models.is_empty() && total_pool > 0;
+            let show_unsupported_banner = is_sub && unsupported_selected > 0;
+            div()
+                .id("editor_config_scroll")
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .overflow_y_scroll()
+                .track_scroll(&editor.config_scroll_handle)
+                .flex()
+                .flex_col()
+                .gap(px(10.0))
+                .child(if is_sub {
+                    render_subscription_section(app, editor, palette, window, cx)
+                } else {
+                    render_api_key_fields(app, editor, palette, window, cx)
+                })
+                .when(show_model_hint_banner || show_unsupported_banner, |el| {
+                    let banner_text = if show_unsupported_banner {
+                        format!(
+                            "{} {} {}",
+                            locale.pick("有", ""),
+                            unsupported_selected,
+                            locale.pick(
+                                "个已选模型暂无可用账号",
+                                "selected models have no active account"
+                            )
+                        )
+                        .trim()
+                        .to_string()
+                    } else {
+                        format!(
+                            "{} {} {}",
+                            locale.pick("已获取", "Fetched"),
+                            total_pool,
+                            locale.pick("个上游模型，待选择", "upstream models")
+                        )
+                    };
+                    let action_text = if show_unsupported_banner {
+                        locale.pick("查看模型", "Review")
+                    } else {
+                        locale.pick("去选择", "Select")
+                    };
+                    el.child(
+                        div()
+                            .id("go_select_models_banner")
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .px(px(12.0))
+                            .py(px(9.0))
+                            .rounded(px(8.0))
+                            .bg(palette.card)
+                            .border_1()
+                            .border_color(if show_unsupported_banner {
+                                palette.amber_soft_border
+                            } else {
+                                palette.border
+                            })
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(palette.card_hover))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    if let Some(ed) = this.editor.as_mut() {
+                                        ed.active_tab = EditorTab::Models;
+                                        cx.notify();
+                                    }
+                                }),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .size(px(6.0))
+                                            .rounded_full()
+                                            .bg(palette.amber_text),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .text_color(palette.foreground)
+                                            .child(banner_text),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(3.0))
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(palette.foreground)
+                                    .child(action_text)
+                                    .child(lucide_icon(
+                                        IconName::ChevronRight,
+                                        12.5,
+                                        palette.muted_foreground,
+                                    )),
+                            ),
+                    )
+                })
+                .into_any_element()
+        }
+        EditorTab::Models => {
+            render_model_pool_section(app, editor, is_sub, palette, window, cx).into_any_element()
+        }
+    };
+
     div()
+        .flex_1()
+        .min_h_0()
+        .w_full()
         .flex()
         .flex_col()
-        .gap(px(11.0))
-        // 表单主体：官方订阅 vs API Key 模式
-        .child(if is_sub {
-            render_subscription_section(app, editor, palette, window, cx)
-        } else {
-            render_api_key_fields(app, editor, palette, window, cx)
-        })
-        // 一体化模型池区块
-        .child(render_model_pool_section(
-            app, editor, is_sub, palette, window, cx,
-        ))
-        // 表单错误提示条
+        .gap(px(10.0))
+        // ① 固定页头：返回 + 服务商身份 + 配置/模型分段切换
+        .child(
+            div()
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .pb(px(8.0))
+                .border_b_1()
+                .border_color(palette.border_subtle)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(7.0))
+                        .min_w_0()
+                        .flex_1()
+                        .child(
+                            div()
+                                .id("editor_header_back_btn")
+                                .size(px(26.0))
+                                .rounded(px(6.0))
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(palette.accent))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, window, cx| {
+                                        this.editor_handle_back(window, cx);
+                                    }),
+                                )
+                                .child(lucide_icon(
+                                    IconName::ChevronLeft,
+                                    15.0,
+                                    palette.foreground,
+                                )),
+                        )
+                        .child(render_brand_avatar(
+                            &header_title,
+                            Some(editor.protocol.as_str()),
+                            header_icon_key,
+                            20.0,
+                            true,
+                            palette,
+                        ))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .text_size(px(13.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(palette.foreground)
+                                .truncate()
+                                .child(header_title),
+                        ),
+                )
+                .child(
+                    div()
+                        .relative()
+                        .flex_shrink_0()
+                        .child(render_segmented_tabs(
+                            vec![
+                                (EditorTab::Config, config_tab_label),
+                                (EditorTab::Models, models_tab_label),
+                            ],
+                            editor.active_tab,
+                            SegmentedTabsSize::Sm,
+                            palette,
+                            move |tab, _, app_cx| {
+                                app_entity.update(app_cx, |this, cx| {
+                                    if let Some(ed) = this.editor.as_mut() {
+                                        ed.active_tab = tab;
+                                        cx.notify();
+                                    }
+                                });
+                            },
+                        ))
+                        .when(unsupported_selected > 0, |el| {
+                            el.child(
+                                div()
+                                    .absolute()
+                                    .top(px(2.0))
+                                    .right(px(2.0))
+                                    .size(px(5.5))
+                                    .rounded_full()
+                                    .bg(palette.amber_text),
+                            )
+                        }),
+                ),
+        )
+        // ② 中间全高主区（配置滚动区 或 全高模型列表）
+        .child(main_content)
+        // ③ 固定底部区：错误横幅 + 吸底操作栏
         .when_some(editor.error_msg.clone(), |el, msg| {
             el.child(
                 div()
+                    .flex_shrink_0()
                     .flex()
                     .items_start()
                     .gap(px(8.0))
@@ -774,7 +1100,6 @@ pub fn render_provider_editor(
                     ),
             )
         })
-        // 底部单行自适应操作栏
         .child(render_editor_footer(
             editor,
             is_sub,
@@ -784,6 +1109,172 @@ pub fn render_provider_editor(
             cx,
         ))
         .into_any_element()
+}
+
+fn render_custom_preset_tile(
+    locale: Locale,
+    palette: ThemePalette,
+    cx: &mut Context<PivotApp>,
+) -> Stateful<Div> {
+    div()
+        .id("preset_tile_custom")
+        .flex_1()
+        .min_w_0()
+        .h(px(38.0))
+        .px(px(8.0))
+        .rounded(px(6.0))
+        .cursor_pointer()
+        .flex()
+        .items_center()
+        .gap(px(8.0))
+        .hover(move |s| s.bg(palette.accent))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, window, cx| {
+                this.editor_choose_preset(None, window, cx);
+            }),
+        )
+        .child(
+            div()
+                .size(px(24.0))
+                .rounded(px(6.0))
+                .flex_shrink_0()
+                .bg(palette.icon_slot_bg)
+                .border_1()
+                .border_color(palette.icon_slot_border)
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(lucide_icon(IconName::Plus, 13.0, palette.foreground)),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_size(px(12.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(palette.foreground)
+                .truncate()
+                .child(locale.pick("自定义服务商", "Custom Provider")),
+        )
+}
+
+fn render_builtin_preset_tile(
+    app: &PivotApp,
+    pr: &Preset,
+    locale: Locale,
+    palette: ThemePalette,
+    cx: &mut Context<PivotApp>,
+) -> Stateful<Div> {
+    let is_sub = is_subscription_preset(pr);
+    let existing_sub_count: Option<usize> = if is_sub {
+        app.providers
+            .iter()
+            .find(|prov| {
+                prov.preset_id.as_deref() == Some(pr.id.as_str())
+                    || (pr.id == "chatgpt_subscription" && prov.protocol == "chatgpt")
+                    || (pr.id == "grok_subscription" && prov.protocol == "grok")
+            })
+            .map(|prov| {
+                app.sub_account_stats
+                    .get(&prov.id)
+                    .map(|s| s.total)
+                    .unwrap_or(0)
+            })
+    } else {
+        None
+    };
+
+    let clean_name = clean_preset_name(&pr.name);
+    let pr_clone = pr.clone();
+    let tile_id = format!("preset_tile_{}", pr.id);
+
+    div()
+        .id(SharedString::from(tile_id))
+        .flex_1()
+        .min_w_0()
+        .h(px(38.0))
+        .px(px(8.0))
+        .rounded(px(6.0))
+        .cursor_pointer()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(6.0))
+        .hover(move |s| s.bg(palette.accent))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, _, window, cx| {
+                this.editor_choose_preset(Some(pr_clone.clone()), window, cx);
+            }),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .min_w_0()
+                .flex_1()
+                .child(render_brand_avatar(
+                    &pr.name,
+                    Some(pr.protocol.as_str()),
+                    pr.icon.as_deref().or(Some(pr.id.as_str())),
+                    24.0,
+                    true,
+                    palette,
+                ))
+                .child(
+                    div()
+                        .min_w_0()
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(palette.foreground)
+                        .truncate()
+                        .child(clean_name),
+                ),
+        )
+        .when(is_sub, |el| {
+            let badge_text = match existing_sub_count {
+                Some(n) if n > 0 => format!("{}·{}", locale.pick("已连", "On"), n),
+                _ => locale.pick("订阅", "Sub").to_string(),
+            };
+            el.child(
+                div()
+                    .flex_shrink_0()
+                    .px(px(4.5))
+                    .py(px(0.5))
+                    .rounded(px(3.5))
+                    .bg(palette.sub_badge_bg)
+                    .border_1()
+                    .border_color(palette.sub_badge_border)
+                    .text_size(px(9.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(palette.sub_badge_text)
+                    .child(badge_text),
+            )
+        })
+}
+
+fn render_preset_grid(
+    app: &PivotApp,
+    items: &[&Preset],
+    cols: usize,
+    locale: Locale,
+    palette: ThemePalette,
+    cx: &mut Context<PivotApp>,
+) -> Div {
+    let mut section = div().flex().flex_col().gap(px(4.0));
+    for chunk in items.chunks(cols) {
+        let mut row = div().flex().items_center().gap(px(6.0));
+        for pr in chunk {
+            row = row.child(render_builtin_preset_tile(app, pr, locale, palette, cx));
+        }
+        for _ in chunk.len()..cols {
+            row = row.child(div().flex_1().min_w_0());
+        }
+        section = section.child(row);
+    }
+    section
 }
 
 fn render_preset_chooser(
@@ -806,212 +1297,121 @@ fn render_preset_chooser(
         .trim()
         .to_lowercase();
 
-    let show_custom = q.is_empty()
-        || "自定义服务商".contains(&q)
-        || "custom".contains(&q)
-        || "openai".contains(&q);
+    let mut content = div().p(px(8.0)).flex().flex_col().gap(px(10.0));
 
-    let filtered_presets: Vec<Preset> = app
-        .presets
-        .iter()
-        .filter(|p| {
-            if q.is_empty() {
-                return true;
-            }
-            p.name.to_lowercase().contains(&q)
-                || p.id.to_lowercase().contains(&q)
-                || p.description.to_lowercase().contains(&q)
-                || p.category.to_lowercase().contains(&q)
-        })
-        .cloned()
-        .collect();
-
-    enum PresetTile {
-        Custom,
-        BuiltIn(Box<Preset>),
-    }
-
-    let mut tiles = Vec::new();
-    if show_custom {
-        tiles.push(PresetTile::Custom);
-    }
-    for pr in filtered_presets {
-        tiles.push(PresetTile::BuiltIn(Box::new(pr)));
-    }
-
-    let mut grid = div().p(px(8.0)).flex().flex_col().gap(px(4.0));
-    if tiles.is_empty() {
-        grid = grid.child(
+    if q.is_empty() {
+        content = content.child(
             div()
-                .py(px(32.0))
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_size(px(11.5))
-                .text_color(palette.muted_foreground)
-                .child(locale.pick("未找到匹配的服务商预设", "No matching presets found")),
+                .rounded(px(6.0))
+                .bg(palette.muted_subtle)
+                .border_1()
+                .border_color(palette.border_subtle)
+                .child(render_custom_preset_tile(locale, palette, cx)),
         );
+
+        let categories: [(&str, &str); 3] = [
+            ("官方订阅", locale.pick("官方订阅", "Subscriptions")),
+            ("常用服务商", locale.pick("常用服务商", "Popular Providers")),
+            ("本地部署", locale.pick("本地部署", "Local Models")),
+        ];
+
+        for (cat_key, cat_title) in categories {
+            let group_items: Vec<&Preset> = app
+                .presets
+                .iter()
+                .filter(|p| p.category == cat_key)
+                .collect();
+            if group_items.is_empty() {
+                continue;
+            }
+            content = content.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .px(px(6.0))
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(palette.muted_foreground)
+                            .child(cat_title.to_string()),
+                    )
+                    .child(render_preset_grid(
+                        app,
+                        &group_items,
+                        cols,
+                        locale,
+                        palette,
+                        cx,
+                    )),
+            );
+        }
     } else {
-        for chunk in tiles.chunks(cols) {
-            let mut row = div().flex().items_center().gap(px(6.0));
-            for item in chunk {
-                match item {
-                    PresetTile::Custom => {
-                        row = row.child(
-                            div()
-                                .id("preset_tile_custom")
-                                .flex_1()
-                                .min_w_0()
-                                .h(px(38.0))
-                                .px(px(8.0))
-                                .rounded(px(6.0))
-                                .cursor_pointer()
-                                .flex()
-                                .items_center()
-                                .gap(px(8.0))
-                                .hover(move |s| s.bg(palette.accent))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, window, cx| {
-                                        this.editor_choose_preset(None, window, cx);
-                                    }),
-                                )
-                                .child(
-                                    div()
-                                        .size(px(24.0))
-                                        .rounded(px(6.0))
-                                        .flex_shrink_0()
-                                        .bg(palette.icon_slot_bg)
-                                        .border_1()
-                                        .border_color(palette.icon_slot_border)
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .child(lucide_icon(
-                                            IconName::Plus,
-                                            13.0,
-                                            palette.foreground,
-                                        )),
-                                )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .text_size(px(12.0))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(palette.foreground)
-                                        .truncate()
-                                        .child(locale.pick("自定义", "Custom")),
-                                ),
-                        );
-                    }
-                    PresetTile::BuiltIn(pr) => {
-                        let is_sub = is_subscription_preset(pr);
-                        let existing_sub_count: Option<usize> = if is_sub {
-                            app.providers
-                                .iter()
-                                .find(|prov| {
-                                    prov.preset_id.as_deref() == Some(pr.id.as_str())
-                                        || (pr.id == "chatgpt_subscription"
-                                            && prov.protocol == "chatgpt")
-                                })
-                                .map(|prov| {
-                                    app.sub_account_stats
-                                        .get(&prov.id)
-                                        .map(|s| s.total)
-                                        .unwrap_or(0)
-                                })
-                        } else {
-                            None
-                        };
+        let show_custom = "自定义服务商".contains(&q)
+            || "custom".contains(&q)
+            || "openai".contains(&q);
+        let filtered_presets: Vec<&Preset> = app
+            .presets
+            .iter()
+            .filter(|p| {
+                p.name.to_lowercase().contains(&q)
+                    || p.id.to_lowercase().contains(&q)
+                    || p.description.to_lowercase().contains(&q)
+                    || p.category.to_lowercase().contains(&q)
+            })
+            .collect();
 
-                        let clean_name = clean_preset_name(&pr.name);
-                        let pr_clone = pr.clone();
-                        let tile_id = format!("preset_tile_{}", pr.id);
-
-                        row = row.child(
-                            div()
-                                .id(SharedString::from(tile_id))
-                                .flex_1()
-                                .min_w_0()
-                                .h(px(38.0))
-                                .px(px(8.0))
-                                .rounded(px(6.0))
-                                .cursor_pointer()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(6.0))
-                                .hover(move |s| s.bg(palette.accent))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _, window, cx| {
-                                        this.editor_choose_preset(
-                                            Some((*pr_clone).clone()),
-                                            window,
-                                            cx,
-                                        );
-                                    }),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(8.0))
-                                        .min_w_0()
-                                        .flex_1()
-                                        .child(render_brand_avatar(
-                                            &pr.name,
-                                            Some(pr.protocol.as_str()),
-                                            pr.icon.as_deref().or(Some(pr.id.as_str())),
-                                            24.0,
-                                            true,
-                                            palette,
-                                        ))
-                                        .child(
-                                            div()
-                                                .min_w_0()
-                                                .text_size(px(12.0))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(palette.foreground)
-                                                .truncate()
-                                                .child(clean_name),
-                                        ),
-                                )
-                                .when(is_sub, |el| {
-                                    let badge_text = match existing_sub_count {
-                                        Some(n) if n > 0 => {
-                                            format!("{}·{}", locale.pick("已连", "On"), n)
-                                        }
-                                        _ => locale.pick("订阅", "Sub").to_string(),
-                                    };
-                                    el.child(
-                                        div()
-                                            .flex_shrink_0()
-                                            .px(px(4.5))
-                                            .py(px(0.5))
-                                            .rounded(px(3.5))
-                                            .bg(palette.sub_badge_bg)
-                                            .border_1()
-                                            .border_color(palette.sub_badge_border)
-                                            .text_size(px(9.5))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(palette.sub_badge_text)
-                                            .child(badge_text),
-                                    )
-                                }),
-                        );
+        if !show_custom && filtered_presets.is_empty() {
+            content = content.child(
+                div()
+                    .py(px(32.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(11.5))
+                    .text_color(palette.muted_foreground)
+                    .child(locale.pick("未找到匹配的服务商预设", "No matching presets found")),
+            );
+        } else {
+            enum SearchTile<'a> {
+                Custom,
+                BuiltIn(&'a Preset),
+            }
+            let mut tiles = Vec::new();
+            if show_custom {
+                tiles.push(SearchTile::Custom);
+            }
+            for pr in filtered_presets {
+                tiles.push(SearchTile::BuiltIn(pr));
+            }
+            let mut grid = div().flex().flex_col().gap(px(4.0));
+            for chunk in tiles.chunks(cols) {
+                let mut row = div().flex().items_center().gap(px(6.0));
+                for item in chunk {
+                    match item {
+                        SearchTile::Custom => {
+                            row = row.child(render_custom_preset_tile(locale, palette, cx));
+                        }
+                        SearchTile::BuiltIn(pr) => {
+                            row = row.child(render_builtin_preset_tile(
+                                app, pr, locale, palette, cx,
+                            ));
+                        }
                     }
                 }
+                for _ in chunk.len()..cols {
+                    row = row.child(div().flex_1().min_w_0());
+                }
+                grid = grid.child(row);
             }
-            for _ in chunk.len()..cols {
-                row = row.child(div().flex_1().min_w_0());
-            }
-            grid = grid.child(row);
+            content = content.child(grid);
         }
     }
 
     div()
+        .flex_1()
+        .min_h_0()
         .w_full()
         .rounded(px(8.0))
         .bg(palette.card)
@@ -1023,6 +1423,7 @@ fn render_preset_chooser(
         // 顶部搜索栏 + 返回按钮
         .child(
             div()
+                .flex_shrink_0()
                 .flex()
                 .items_center()
                 .gap(px(8.0))
@@ -1045,7 +1446,16 @@ fn render_preset_chooser(
                         })),
                 ),
         )
-        .child(grid)
+        .child(
+            div()
+                .id("preset_chooser_scroll")
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .overflow_y_scroll()
+                .track_scroll(&editor.preset_scroll_handle)
+                .child(content),
+        )
 }
 
 fn render_api_key_fields(
@@ -1062,25 +1472,31 @@ fn render_api_key_fields(
     let url_hint = validate_base_url_hint(&cur_url, locale);
 
     let is_local_optional_key = editor.protocol == "ollama"
+        || cur_url.contains("127.0.0.1")
+        || cur_url.contains("localhost")
         || editor
             .selected_preset
             .as_ref()
             .map(|p| p.category.contains("本地"))
             .unwrap_or(false);
 
-    let protocols: [&str; 6] = [
-        "openai",
-        "anthropic",
-        "gemini",
-        "openrouter",
-        "ollama",
-        "chatgpt",
-    ];
+    let url_modified_from_preset = editor
+        .selected_preset
+        .as_ref()
+        .map(|pr| normalize_url_cmp(&cur_url) != normalize_url_cmp(&pr.base_url))
+        .unwrap_or(false);
+
+    let protocols: [&str; 3] = ["openai", "anthropic", "gemini"];
 
     div()
+        .rounded(px(8.0))
+        .bg(palette.card)
+        .border_1()
+        .border_color(palette.border)
+        .p(px(12.0))
         .flex()
         .flex_col()
-        .gap(px(10.0))
+        .gap(px(12.0))
         // 1. 服务商名称
         .child(
             div()
@@ -1089,38 +1505,10 @@ fn render_api_key_fields(
                 .gap(px(4.5))
                 .child(
                     div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            div()
-                                .text_size(px(11.5))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(palette.foreground)
-                                .child(locale.pick("名称", "Name")),
-                        )
-                        .when_some(editor.selected_preset.as_ref(), |el, pr| {
-                            el.child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(5.0))
-                                    .child(render_brand_avatar(
-                                        &pr.name,
-                                        Some(pr.protocol.as_str()),
-                                        pr.icon.as_deref().or(Some(pr.id.as_str())),
-                                        16.0,
-                                        true,
-                                        palette,
-                                    ))
-                                    .child(
-                                        div()
-                                            .text_size(px(11.0))
-                                            .text_color(palette.muted_foreground)
-                                            .child(clean_preset_name(&pr.name)),
-                                    ),
-                            )
-                        }),
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(palette.foreground)
+                        .child(locale.pick("名称", "Name")),
                 )
                 .child(
                     NativeTextInput::new(&editor.name_input, palette)
@@ -1210,8 +1598,34 @@ fn render_api_key_fields(
                                         .into_any_element()
                                 }),
                         )
-                        // 右上角内联测速操作
-                        .child(render_inline_endpoint_tester(editor, locale, palette, cx)),
+                        // 右上角：恢复默认地址（仅当预设地址被修改时）+ 内联测速操作
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .when(url_modified_from_preset, |el| {
+                                    el.child(
+                                        div()
+                                            .id("reset_preset_base_url_btn")
+                                            .cursor_pointer()
+                                            .text_size(px(10.5))
+                                            .text_color(palette.muted_foreground)
+                                            .hover(move |s| s.text_color(palette.foreground))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, window, cx| {
+                                                    cx.stop_propagation();
+                                                    this.editor_reset_preset_base_url(window, cx);
+                                                }),
+                                            )
+                                            .child(locale.pick("恢复默认", "Reset")),
+                                    )
+                                })
+                                .child(render_inline_endpoint_tester(
+                                    editor, locale, palette, cx,
+                                )),
+                        ),
                 )
                 // 展开的紧凑协议选择列表（仅自定义模式）
                 .when(is_custom && editor.protocol_picker_open, |el| {
@@ -1610,8 +2024,12 @@ fn render_editor_footer(
     cx: &mut Context<PivotApp>,
 ) -> Div {
     let sub_ready = is_sub && !editor.sub_accounts.is_empty() && !editor.selected_models.is_empty();
+    let show_select_models_hint = !editor.fetching_models
+        && (!is_sub || !editor.sub_accounts.is_empty())
+        && editor.selected_models.is_empty();
 
     div()
+        .flex_shrink_0()
         .flex()
         .items_center()
         .justify_between()
@@ -1632,7 +2050,7 @@ fn render_editor_footer(
         } else {
             div()
         })
-        // 右侧：状态文案 + 返回/完成/保存
+        // 右侧：状态文案 / 去选模型快捷跳转 + 完成/保存
         .child(
             div()
                 .flex()
@@ -1669,19 +2087,43 @@ fn render_editor_footer(
                             ),
                     )
                 })
-                .when(
-                    !editor.fetching_models
-                        && (!is_sub || !editor.sub_accounts.is_empty())
-                        && editor.selected_models.is_empty(),
-                    |el| {
+                .when(show_select_models_hint, |el| {
+                    if editor.active_tab == EditorTab::Config {
+                        el.child(
+                            div()
+                                .id("footer_go_models_btn")
+                                .flex()
+                                .items_center()
+                                .gap(px(2.0))
+                                .cursor_pointer()
+                                .text_size(px(11.0))
+                                .text_color(palette.amber_text)
+                                .hover(|s| s.opacity(0.8))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        if let Some(ed) = this.editor.as_mut() {
+                                            ed.active_tab = EditorTab::Models;
+                                            cx.notify();
+                                        }
+                                    }),
+                                )
+                                .child(locale.pick("去选择模型", "Select models"))
+                                .child(lucide_icon(
+                                    IconName::ChevronRight,
+                                    11.5,
+                                    palette.amber_text,
+                                )),
+                        )
+                    } else {
                         el.child(
                             div()
                                 .text_size(px(11.0))
                                 .text_color(palette.amber_text)
-                                .child(locale.pick("请先选择模型", "Select models first")),
+                                .child(locale.pick("请至少选择一个模型", "Select at least one model")),
                         )
-                    },
-                )
+                    }
+                })
                 .child(if is_sub && !editor.sub_accounts.is_empty() {
                     NativeButton::new(
                         if editor.saving {
@@ -1699,36 +2141,21 @@ fn render_editor_footer(
                     }))
                     .into_any_element()
                 } else {
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(8.0))
-                        .child(
-                            NativeButton::new(locale.pick("返回", "Back"), palette)
-                                .outline()
-                                .sm()
-                                .disabled(editor.saving)
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.editor_handle_back(window, cx);
-                                })),
-                        )
-                        .child(
-                            NativeButton::new(
-                                if editor.saving {
-                                    locale.pick("保存中…", "Saving…")
-                                } else {
-                                    locale.pick("保存", "Save")
-                                },
-                                palette,
-                            )
-                            .primary()
-                            .sm()
-                            .disabled(editor.saving)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.editor_save(cx);
-                            })),
-                        )
-                        .into_any_element()
+                    NativeButton::new(
+                        if editor.saving {
+                            locale.pick("保存中…", "Saving…")
+                        } else {
+                            locale.pick("保存", "Save")
+                        },
+                        palette,
+                    )
+                    .primary()
+                    .sm()
+                    .disabled(editor.saving)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.editor_save(cx);
+                    }))
+                    .into_any_element()
                 }),
         )
 }

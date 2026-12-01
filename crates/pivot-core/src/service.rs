@@ -38,7 +38,12 @@ fn infer_model_heuristics(name: &str, n: &str) -> (bool, bool, Option<u64>) {
         || n.contains("o4")
         || n.contains("high")
         || n.contains("gemini-3")
-        || n.contains("gemini-2.5");
+        || n.contains("gemini-2.5")
+        || n.starts_with("grok-4.7")
+        || n.starts_with("grok-4.6")
+        || n.starts_with("grok-4.5")
+        || n.starts_with("grok-4.3")
+        || n.starts_with("grok-3-mini");
 
     // 2. 视觉多模态推断 (支持图片输入)
     let vision = if is_pure_non_text_model(n) {
@@ -58,6 +63,7 @@ fn infer_model_heuristics(name: &str, n: &str) -> (bool, bool, Option<u64>) {
             || n.starts_with("o1")
             || n.starts_with("o3")
             || n.starts_with("o4")
+            || n.starts_with("grok-4")
             || n.contains("qwen-vl")
             || n.contains("qwen2-vl")
             || n.contains("qwen2.5-vl")
@@ -68,6 +74,16 @@ fn infer_model_heuristics(name: &str, n: &str) -> (bool, bool, Option<u64>) {
         Some(1_048_576) // 1M
     } else if n.starts_with("claude-3") || n.starts_with("claude-4") {
         Some(200_000) // 200K
+    } else if n.starts_with("grok-4.20") {
+        Some(2_000_000)
+    } else if n.starts_with("grok-4.3") {
+        Some(1_000_000)
+    } else if n.starts_with("grok-4.5") || n.starts_with("grok-4.6") || n.starts_with("grok-4.7") {
+        Some(500_000)
+    } else if n.starts_with("grok-build") {
+        Some(256_000)
+    } else if n.starts_with("grok-composer") {
+        Some(200_000)
     } else if n.starts_with("gpt-4o") || n.starts_with("o1") || n.starts_with("o3") || n.starts_with("gpt-5") {
         Some(128_000) // 128K
     } else if n.contains("deepseek") {
@@ -196,32 +212,33 @@ async fn measure_http_latency(
     base_url: &str,
     api_key: Option<&str>,
 ) -> Result<i64, String> {
-    let url = base_url.trim().trim_end_matches('/').to_string();
-    if url.is_empty() {
+    let trimmed = base_url.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
         return Err("请输入有效的接口基地址".to_string());
     }
 
-    let start = Instant::now();
-    let mut req = client
-        .get(&url)
-        .timeout(std::time::Duration::from_secs(5));
+    let target_url = crate::provider_models::models_url(protocol, trimmed)
+        .map(|u| u.to_string())
+        .unwrap_or_else(|_| trimmed.to_string());
 
-    if let Some(key) = api_key.filter(|k| !k.trim().is_empty()) {
-        let trimmed_key = key.trim();
-        if protocol == "anthropic" {
-            req = req
-                .header("x-api-key", trimmed_key)
-                .header("authorization", format!("Bearer {}", trimmed_key));
-        } else {
-            req = req.header("authorization", format!("Bearer {}", trimmed_key));
-        }
-    }
+    let start = Instant::now();
+    let req = crate::provider_models::apply_models_request_headers(
+        client
+            .get(&target_url)
+            .timeout(std::time::Duration::from_secs(5)),
+        protocol,
+        api_key.unwrap_or(""),
+    );
 
     let res = req.send().await;
-    let latency_ms = start.elapsed().as_millis() as i64;
+    let latency_ms = (start.elapsed().as_millis() as i64).max(1);
 
     match res {
-        Ok(_) => Ok(latency_ms),
+        Ok(resp) => match resp.status().as_u16() {
+            401 | 403 => Err("认证失败，请检查 API 密钥".to_string()),
+            500..=599 => Err(format!("服务商异常（HTTP {}）", resp.status().as_u16())),
+            _ => Ok(latency_ms),
+        },
         Err(e) => {
             if e.is_timeout() {
                 return Err("连接超时 (5s)".to_string());
@@ -229,8 +246,7 @@ async fn measure_http_latency(
             if e.is_connect() {
                 return Err("无法连接至服务器，请检查地址或网络".to_string());
             }
-            // 404/401 等 HTTP 状态码表明服务物理可通
-            Ok(latency_ms)
+            Err("无法连接至服务器，请检查地址或网络".to_string())
         }
     }
 }
@@ -244,8 +260,10 @@ pub async fn test_provider_latency(state: &AppState, id: String) -> Result<i64, 
 
     let is_sub = provider.auth_type.as_deref() == Some("subscription_pool")
         || provider.preset_id.as_deref() == Some("chatgpt_subscription")
+        || provider.preset_id.as_deref() == Some("grok_subscription")
         || provider.preset_id.as_deref() == Some("antigravity")
-        || provider.protocol == "chatgpt";
+        || provider.protocol == "chatgpt"
+        || provider.protocol == "grok";
 
     if is_sub {
         let accounts = state.db.get_subscription_accounts(&provider.id).unwrap_or_default();
@@ -264,6 +282,35 @@ pub async fn test_provider_latency(state: &AppState, id: String) -> Result<i64, 
                         .timeout(std::time::Duration::from_secs(5))
                         .send()
                         .await;
+                    match res {
+                        Ok(r) if r.status().is_success() => Ok(start.elapsed().as_millis() as i64),
+                        Ok(r) if r.status() == reqwest::StatusCode::UNAUTHORIZED => {
+                            if oauth::try_refresh_subscription_account(&state.db, &state.http_client, &acc.id)
+                                .await
+                                .is_ok()
+                            {
+                                Ok(start.elapsed().as_millis() as i64)
+                            } else {
+                                let _ = state.db.set_account_auth_invalid(&acc.id, true);
+                                Err("订阅账号授权已失效，请在编辑中重新授权".to_string())
+                            }
+                        }
+                        Ok(_) => Ok(start.elapsed().as_millis() as i64),
+                        Err(e) => Err(format!("连接超时或失败: {}", e)),
+                    }
+                } else if provider.protocol == "grok" {
+                    let ep = oauth::resolve_grok_proxy_url(&provider.base_url, "/models");
+                    let res = oauth::apply_grok_cli_headers(
+                        state
+                            .http_client
+                            .get(&ep)
+                            .header("accept", "application/json")
+                            .timeout(std::time::Duration::from_secs(5)),
+                        &acc.access_token,
+                        None,
+                    )
+                    .send()
+                    .await;
                     match res {
                         Ok(r) if r.status().is_success() => Ok(start.elapsed().as_millis() as i64),
                         Ok(r) if r.status() == reqwest::StatusCode::UNAUTHORIZED => {
@@ -338,6 +385,15 @@ pub async fn test_endpoint_latency(
         api_key.as_deref(),
     )
     .await
+}
+
+pub async fn probe_endpoint(
+    protocol: String,
+    base_url: String,
+    api_key: Option<String>,
+) -> Result<crate::provider_models::EndpointProbeResult, String> {
+    crate::provider_models::probe_endpoint(&protocol, &base_url, api_key.as_deref().unwrap_or(""))
+        .await
 }
 
 pub async fn get_logs(
@@ -540,31 +596,47 @@ async fn probe_account_capabilities(
     account_type: &str,
     access_token: &str,
 ) -> (Option<String>, Option<Vec<String>>) {
-    if account_type == "chatgpt" {
-        let (models_res, plan_type) = tokio::join!(
-            oauth::fetch_chatgpt_account_models(&state.http_client, access_token),
-            oauth::fetch_chatgpt_plan_type(&state.http_client, access_token),
-        );
-        let supported_models = models_res.ok().filter(|m| !m.is_empty());
-        (plan_type, supported_models)
-    } else {
-        let base_url = state
-            .db
-            .get_providers()
-            .ok()
-            .and_then(|list| {
-                list.into_iter()
-                    .find(|p| p.id == provider_id)
-                    .map(|p| p.base_url)
-            })
-            .filter(|u| !u.trim().is_empty())
-            .unwrap_or_else(|| "https://daily-cloudcode-pa.googleapis.com".to_string());
-        let supported_models =
-            oauth::fetch_antigravity_models(&state.http_client, access_token, &base_url)
-                .await
-                .ok()
-                .filter(|m| !m.is_empty());
-        (None, supported_models)
+    let resolved_base_url = state
+        .db
+        .get_providers()
+        .ok()
+        .and_then(|list| {
+            list.into_iter()
+                .find(|p| p.id == provider_id)
+                .map(|p| p.base_url)
+        })
+        .filter(|u| !u.trim().is_empty());
+
+    match account_type {
+        "chatgpt" => {
+            let (models_res, plan_type) = tokio::join!(
+                oauth::fetch_chatgpt_account_models(&state.http_client, access_token),
+                oauth::fetch_chatgpt_plan_type(&state.http_client, access_token),
+            );
+            let supported_models = models_res.ok().filter(|m| !m.is_empty());
+            (plan_type, supported_models)
+        }
+        "grok" => {
+            let base_url = resolved_base_url
+                .unwrap_or_else(|| oauth::GROK_CLI_CHAT_PROXY_BASE_URL.to_string());
+            let (models_res, quota_res) = tokio::join!(
+                oauth::fetch_grok_account_models(&state.http_client, access_token, &base_url),
+                oauth::fetch_grok_quota(&state.http_client, access_token, &base_url),
+            );
+            let supported_models = models_res.ok().filter(|m| !m.is_empty());
+            let plan_type = quota_res.ok().and_then(|(_, pt)| pt);
+            (plan_type, supported_models)
+        }
+        _ => {
+            let base_url = resolved_base_url
+                .unwrap_or_else(|| "https://daily-cloudcode-pa.googleapis.com".to_string());
+            let (models_res, plan_type) = tokio::join!(
+                oauth::fetch_antigravity_models(&state.http_client, access_token, &base_url),
+                oauth::fetch_antigravity_plan_type(&state.http_client, access_token, &base_url),
+            );
+            let supported_models = models_res.ok().filter(|m| !m.is_empty());
+            (plan_type, supported_models)
+        }
     }
 }
 
@@ -652,24 +724,39 @@ pub async fn start_subscription_oauth(
     provider_id: String,
     account_type: String,
 ) -> Result<SubscriptionAccount, String> {
-    let token_resp = if account_type == "chatgpt" {
-        let pkce = oauth::generate_pkce();
-        let state_str = uuid::Uuid::new_v4().to_string();
-        let auth_url = oauth::build_chatgpt_auth_url(&pkce, &state_str);
+    let token_resp = match account_type.as_str() {
+        "chatgpt" => {
+            let pkce = oauth::generate_pkce();
+            let state_str = uuid::Uuid::new_v4().to_string();
+            let auth_url = oauth::build_chatgpt_auth_url(&pkce, &state_str);
 
-        open::that(&auth_url).map_err(|e| format!("无法打开浏览器: {}", e))?;
+            open::that(&auth_url).map_err(|e| format!("无法打开浏览器: {}", e))?;
 
-        let code = oauth::listen_for_chatgpt_code(&state_str, 120).await?;
-        oauth::exchange_chatgpt_code(&state.http_client, &code, &pkce.verifier).await?
-    } else {
-        let pkce = oauth::generate_pkce();
-        let state_str = uuid::Uuid::new_v4().to_string();
-        let auth_url = oauth::build_auth_url(&pkce, &state_str);
+            let code = oauth::listen_for_chatgpt_code(&state_str, 120).await?;
+            oauth::exchange_chatgpt_code(&state.http_client, &code, &pkce.verifier).await?
+        }
+        "grok" => {
+            let (listener, redirect_uri) = oauth::bind_grok_callback_listener().await?;
+            let pkce = oauth::generate_pkce();
+            let state_str = uuid::Uuid::new_v4().to_string();
+            let auth_url = oauth::build_grok_auth_url(&pkce, &state_str, &redirect_uri);
 
-        open::that(&auth_url).map_err(|e| format!("无法打开浏览器: {}", e))?;
+            open::that(&auth_url).map_err(|e| format!("无法打开浏览器: {}", e))?;
 
-        let code = oauth::listen_for_code(&state_str, 120).await?;
-        oauth::exchange_code_for_tokens(&state.http_client, &code, &pkce.verifier).await?
+            let code = oauth::listen_for_grok_code(listener, &state_str, 180).await?;
+            oauth::exchange_grok_code(&state.http_client, &code, &pkce.verifier, &redirect_uri)
+                .await?
+        }
+        _ => {
+            let pkce = oauth::generate_pkce();
+            let state_str = uuid::Uuid::new_v4().to_string();
+            let auth_url = oauth::build_auth_url(&pkce, &state_str);
+
+            open::that(&auth_url).map_err(|e| format!("无法打开浏览器: {}", e))?;
+
+            let code = oauth::listen_for_code(&state_str, 120).await?;
+            oauth::exchange_code_for_tokens(&state.http_client, &code, &pkce.verifier).await?
+        }
     };
 
     let (plan_type, supported_models) = probe_account_capabilities(
@@ -708,6 +795,30 @@ pub async fn import_codex_subscription_account(
         state,
         provider_id,
         "chatgpt".to_string(),
+        token_resp,
+        plan_type,
+        supported_models,
+    )
+}
+
+pub async fn import_grok_subscription_account(
+    state: &AppState,
+    provider_id: String,
+) -> Result<SubscriptionAccount, String> {
+    let token_resp = oauth::import_local_grok_account(&state.http_client).await?;
+
+    let (plan_type, supported_models) = probe_account_capabilities(
+        state,
+        &provider_id,
+        "grok",
+        &token_resp.access_token,
+    )
+    .await;
+
+    upsert_subscription_account_from_token(
+        state,
+        provider_id,
+        "grok".to_string(),
         token_resp,
         plan_type,
         supported_models,
@@ -765,13 +876,14 @@ pub async fn sync_subscription_models(
     let mut union_models = Vec::new();
     let mut union_seen = std::collections::HashSet::new();
     let mut last_err = String::new();
-    let mut is_chatgpt_pool = true;
+    let is_chatgpt_pool = enabled_accounts
+        .iter()
+        .all(|a| a.account_type == "chatgpt");
+    let is_antigravity_pool = enabled_accounts
+        .iter()
+        .all(|a| a.account_type != "chatgpt" && a.account_type != "grok");
 
     for mut account in enabled_accounts.clone() {
-        if account.account_type != "chatgpt" {
-            is_chatgpt_pool = false;
-        }
-
         // 若 Token 临期，使用单飞锁自动续期后再探测模型
         match oauth::ensure_or_refresh_account_token(&state.db, &state.http_client, &account.id, None).await {
             Ok(refreshed) => {
@@ -787,18 +899,54 @@ pub async fn sync_subscription_models(
             }
         }
 
-        let fetched_res = if account.account_type == "chatgpt" {
-            let (models_res, plan_type) = tokio::join!(
-                oauth::fetch_chatgpt_account_models(&state.http_client, &account.access_token),
-                oauth::fetch_chatgpt_plan_type(&state.http_client, &account.access_token),
-            );
-            if let Some(ref pt) = plan_type {
-                let _ = state.db.update_account_plan_type(&account.id, pt);
+        let fetched_res = match account.account_type.as_str() {
+            "chatgpt" => {
+                let (models_res, plan_type) = tokio::join!(
+                    oauth::fetch_chatgpt_account_models(&state.http_client, &account.access_token),
+                    oauth::fetch_chatgpt_plan_type(&state.http_client, &account.access_token),
+                );
+                if let Some(ref pt) = plan_type {
+                    let _ = state.db.update_account_plan_type(&account.id, pt);
+                }
+                models_res
             }
-            models_res
-        } else {
-            oauth::fetch_antigravity_models(&state.http_client, &account.access_token, &base_url)
-                .await
+            "grok" => {
+                let grok_base = if base_url.trim().is_empty() {
+                    oauth::GROK_CLI_CHAT_PROXY_BASE_URL.to_string()
+                } else {
+                    base_url.clone()
+                };
+                let (models_res, quota_res) = tokio::join!(
+                    oauth::fetch_grok_account_models(
+                        &state.http_client,
+                        &account.access_token,
+                        &grok_base,
+                    ),
+                    oauth::fetch_grok_quota(&state.http_client, &account.access_token, &grok_base),
+                );
+                if let Ok((_, Some(ref pt))) = quota_res {
+                    let _ = state.db.update_account_plan_type(&account.id, pt);
+                }
+                models_res
+            }
+            _ => {
+                let (models_res, plan_type) = tokio::join!(
+                    oauth::fetch_antigravity_models(
+                        &state.http_client,
+                        &account.access_token,
+                        &base_url
+                    ),
+                    oauth::fetch_antigravity_plan_type(
+                        &state.http_client,
+                        &account.access_token,
+                        &base_url
+                    ),
+                );
+                if let Some(ref pt) = plan_type {
+                    let _ = state.db.update_account_plan_type(&account.id, pt);
+                }
+                models_res
+            }
         };
 
         match fetched_res {
@@ -826,6 +974,9 @@ pub async fn sync_subscription_models(
     }
 
     if !union_models.is_empty() {
+        if is_antigravity_pool {
+            oauth::sort_antigravity_models(&mut union_models);
+        }
         return Ok(union_models);
     }
 
@@ -841,6 +992,9 @@ pub async fn sync_subscription_models(
         }
     }
     if !union_models.is_empty() {
+        if is_antigravity_pool {
+            oauth::sort_antigravity_models(&mut union_models);
+        }
         return Ok(union_models);
     }
 
@@ -900,54 +1054,92 @@ pub async fn get_subscription_account_quota(
         }
     }
 
-    let (buckets, reset_credits, detected_plan) = if account.account_type == "chatgpt" {
-        match oauth::fetch_chatgpt_quota(&state.http_client, &account.access_token).await {
-            Ok((b, rc, pt)) => {
-                if let Some(ref p) = pt {
-                    let _ = state.db.update_account_plan_type(&account.id, p);
+    let (buckets, reset_credits, detected_plan) = match account.account_type.as_str() {
+        "chatgpt" => {
+            match oauth::fetch_chatgpt_quota(&state.http_client, &account.access_token).await {
+                Ok((b, rc, pt)) => {
+                    if let Some(ref p) = pt {
+                        let _ = state.db.update_account_plan_type(&account.id, p);
+                    }
+                    (b, Some(rc), pt.or_else(|| account.plan_type.clone()))
                 }
-                (b, Some(rc), pt.or_else(|| account.plan_type.clone()))
-            }
-            Err(e) => {
-                let is_auth_err = oauth::is_token_revoked_or_invalid(&e);
-                if is_auth_err {
-                    let _ = state.db.set_account_auth_invalid(&account.id, true);
+                Err(e) => {
+                    let is_auth_err = oauth::is_token_revoked_or_invalid(&e);
+                    if is_auth_err {
+                        let _ = state.db.set_account_auth_invalid(&account.id, true);
+                    }
+                    return Ok(oauth::AccountQuota {
+                        account_id,
+                        updated_at: now_sec,
+                        buckets: Vec::new(),
+                        reset_credits: None,
+                        plan_type: account.plan_type.clone(),
+                        error: Some(if is_auth_err { "账号授权已失效，请重新授权".to_string() } else { e }),
+                    });
                 }
-                return Ok(oauth::AccountQuota {
-                    account_id,
-                    updated_at: now_sec,
-                    buckets: Vec::new(),
-                    reset_credits: None,
-                    plan_type: account.plan_type.clone(),
-                    error: Some(if is_auth_err { "账号授权已失效，请重新授权".to_string() } else { e }),
-                });
             }
         }
-    } else {
-        let url = base_url
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "https://cloudcode-pa.googleapis.com".to_string());
-        match oauth::fetch_antigravity_quota(&state.http_client, &account.access_token, &url).await {
-            Ok(b) => (b, None, account.plan_type.clone()),
-            Err(e) => {
-                let is_auth_err = oauth::is_token_revoked_or_invalid(&e);
-                if is_auth_err {
-                    let _ = state.db.set_account_auth_invalid(&account.id, true);
+        "grok" => {
+            let url = base_url
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| oauth::GROK_CLI_CHAT_PROXY_BASE_URL.to_string());
+            match oauth::fetch_grok_quota(&state.http_client, &account.access_token, &url).await {
+                Ok((b, pt)) => {
+                    if let Some(ref p) = pt {
+                        let _ = state.db.update_account_plan_type(&account.id, p);
+                    }
+                    (b, None, pt.or_else(|| account.plan_type.clone()))
                 }
-                return Ok(oauth::AccountQuota {
-                    account_id,
-                    updated_at: now_sec,
-                    buckets: Vec::new(),
-                    reset_credits: None,
-                    plan_type: account.plan_type.clone(),
-                    error: Some(if is_auth_err { "账号授权已失效，请重新授权".to_string() } else { e }),
-                });
+                Err(e) => {
+                    let is_auth_err = oauth::is_token_revoked_or_invalid(&e);
+                    if is_auth_err {
+                        let _ = state.db.set_account_auth_invalid(&account.id, true);
+                    }
+                    return Ok(oauth::AccountQuota {
+                        account_id,
+                        updated_at: now_sec,
+                        buckets: Vec::new(),
+                        reset_credits: None,
+                        plan_type: account.plan_type.clone(),
+                        error: Some(if is_auth_err { "账号授权已失效，请重新授权".to_string() } else { e }),
+                    });
+                }
+            }
+        }
+        _ => {
+            let url = base_url
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "https://cloudcode-pa.googleapis.com".to_string());
+            let (quota_res, detected_plan) = tokio::join!(
+                oauth::fetch_antigravity_quota(&state.http_client, &account.access_token, &url),
+                oauth::fetch_antigravity_plan_type(&state.http_client, &account.access_token, &url),
+            );
+            if let Some(ref p) = detected_plan {
+                let _ = state.db.update_account_plan_type(&account.id, p);
+            }
+            match quota_res {
+                Ok(b) => (b, None, detected_plan.or_else(|| account.plan_type.clone())),
+                Err(e) => {
+                    let is_auth_err = oauth::is_token_revoked_or_invalid(&e);
+                    if is_auth_err {
+                        let _ = state.db.set_account_auth_invalid(&account.id, true);
+                    }
+                    return Ok(oauth::AccountQuota {
+                        account_id,
+                        updated_at: now_sec,
+                        buckets: Vec::new(),
+                        reset_credits: None,
+                        plan_type: detected_plan.or_else(|| account.plan_type.clone()),
+                        error: Some(if is_auth_err { "账号授权已失效，请重新授权".to_string() } else { e }),
+                    });
+                }
             }
         }
     };
 
-    if account.account_type == "chatgpt" {
+    if account.account_type == "chatgpt" || account.account_type == "grok" {
         let mut any_exhausted = false;
         let mut max_reset_sec = 0i64;
         for b in &buckets {

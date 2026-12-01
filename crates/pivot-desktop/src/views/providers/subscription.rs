@@ -1,19 +1,234 @@
 use crate::components::button::NativeButton;
-use crate::components::icons::{lucide_icon, lucide_spinner, render_brand_avatar};
+use crate::components::icons::{lucide_icon, lucide_spinner};
 use crate::components::switch::NativeSwitch;
 use crate::i18n::Locale;
 use crate::theme::ThemePalette;
 use crate::views::providers::context_menu::format_short_reset_time;
-use crate::views::providers::editor::ProviderEditorState;
+use crate::views::providers::editor::{EditorTab, ModelAccountFilter, ProviderEditorState};
 use crate::PivotApp;
 use gpui_kit::assets::IconName;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use pivot_core::db::SubscriptionAccount;
-use pivot_core::oauth::{AccountQuota, QuotaBucket, ResetCredit};
+use pivot_core::model_catalog::collapse_provider_models;
+use pivot_core::oauth::{account_supports_model, AccountQuota, QuotaBucket, ResetCredit};
+use std::collections::{HashMap, HashSet};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelAccountCoverage {
+    pub supported_enabled: usize,
+    pub total_enabled: usize,
+    pub exclusive_plan: Option<String>,
+    pub supported_labels: Vec<String>,
+}
+
+/// 获取账号已确认的订阅等级（优先账号自身持久化值，其次配额响应；空串视为 None，绝不设默认值）
+pub fn resolve_account_plan<'a>(
+    acc: &'a SubscriptionAccount,
+    quota: Option<&'a AccountQuota>,
+) -> Option<&'a str> {
+    acc.plan_type
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            quota
+                .and_then(|q| q.plan_type.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+}
+
+/// 统一渲染三档分层视觉等级徽章（仅在等级明确已知时调用）
+pub fn render_plan_badge(plan: &str, palette: ThemePalette) -> Div {
+    let lower = plan.trim().to_ascii_lowercase();
+    let is_high_tier = lower.contains("ultra")
+        || lower.contains("super")
+        || lower.contains("heavy")
+        || (lower.contains("pro") && !lower.contains("lite"))
+        || lower.contains("team")
+        || lower.contains("enterprise");
+    let is_free = lower == "free" || lower.contains("free");
+
+    let (bg, border, fg) = if is_high_tier {
+        (
+            palette.blue_soft_bg,
+            palette.blue_soft_border,
+            palette.blue_text,
+        )
+    } else if is_free {
+        (
+            palette.muted_subtle,
+            palette.border_subtle,
+            palette.muted_foreground,
+        )
+    } else {
+        (palette.secondary, palette.border_subtle, palette.foreground)
+    };
+
+    div()
+        .px(px(5.0))
+        .py(px(1.0))
+        .rounded(px(4.0))
+        .bg(bg)
+        .border_1()
+        .border_color(border)
+        .text_size(px(10.0))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(fg)
+        .flex_shrink_0()
+        .child(plan.trim().to_string())
+}
+
+/// 统计账号在当前候选模型池中支持的逻辑模型数量（未探测支持列表返回 None）
+pub fn account_supported_logical_count(
+    acc: &SubscriptionAccount,
+    pool_models: &[String],
+) -> Option<usize> {
+    acc.supported_models.as_ref()?;
+    let logical = collapse_provider_models(pool_models);
+    Some(
+        logical
+            .iter()
+            .filter(|entry| entry.raw_ids.iter().any(|id| account_supports_model(acc, id)))
+            .count(),
+    )
+}
+
+/// 计算单模型或逻辑模型组在已启用账号池中的支持覆盖情况
+pub fn compute_model_coverage(
+    accounts: &[SubscriptionAccount],
+    quotas: &HashMap<String, AccountQuota>,
+    raw_ids: &[String],
+) -> ModelAccountCoverage {
+    let enabled_accounts: Vec<&SubscriptionAccount> =
+        accounts.iter().filter(|a| a.enabled).collect();
+    let total_enabled = enabled_accounts.len();
+
+    let mut supporting: Vec<&SubscriptionAccount> = Vec::new();
+    for acc in &enabled_accounts {
+        if raw_ids.iter().any(|id| account_supports_model(acc, id)) {
+            supporting.push(*acc);
+        }
+    }
+
+    let supported_enabled = supporting.len();
+    let exclusive_plan = if supported_enabled > 0 && supported_enabled < total_enabled {
+        let plans: Vec<Option<&str>> = supporting
+            .iter()
+            .map(|acc| resolve_account_plan(acc, quotas.get(&acc.id)))
+            .collect();
+        if plans.iter().all(|p| p.is_some()) {
+            let mut distinct = HashSet::new();
+            for p in plans.iter().flatten() {
+                distinct.insert(p.to_ascii_lowercase());
+            }
+            if distinct.len() == 1 {
+                plans.into_iter().flatten().next().map(str::to_string)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let supported_labels = supporting
+        .into_iter()
+        .map(|acc| {
+            let email = acc
+                .email
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| {
+                    let short: String = acc.id.chars().take(8).collect();
+                    format!("Account {}", short)
+                });
+            if let Some(plan) = resolve_account_plan(acc, quotas.get(&acc.id)) {
+                format!("{} ({})", email, plan)
+            } else {
+                email
+            }
+        })
+        .collect();
+
+    ModelAccountCoverage {
+        supported_enabled,
+        total_enabled,
+        exclusive_plan,
+        supported_labels,
+    }
+}
+
+/// 判断已启用订阅账号池是否存在订阅等级或模型权限差异（单账号或完全同级返回 false）
+pub fn pool_has_heterogeneous_tiers(
+    accounts: &[SubscriptionAccount],
+    quotas: &HashMap<String, AccountQuota>,
+    pool_models: &[String],
+) -> bool {
+    let enabled_accounts: Vec<&SubscriptionAccount> =
+        accounts.iter().filter(|a| a.enabled).collect();
+    if enabled_accounts.len() <= 1 {
+        return false;
+    }
+
+    let mut known_plans = HashSet::new();
+    for acc in &enabled_accounts {
+        if let Some(plan) = resolve_account_plan(acc, quotas.get(&acc.id)) {
+            known_plans.insert(plan.to_ascii_lowercase());
+        }
+    }
+    if known_plans.len() > 1 {
+        return true;
+    }
+
+    if enabled_accounts.iter().any(|a| a.supported_models.is_some()) {
+        let logical = collapse_provider_models(pool_models);
+        for entry in logical {
+            let cov = compute_model_coverage(accounts, quotas, &entry.raw_ids);
+            if cov.supported_enabled > 0 && cov.supported_enabled < cov.total_enabled {
+                return true;
+            }
+        }
+    }
+
+    false
+}
+
+/// 统计已勾选模型中因高阶账号停用/缺失而失去可用账号支持的逻辑模型数
+pub fn count_unsupported_selected_models(
+    accounts: &[SubscriptionAccount],
+    selected_models: &[String],
+) -> usize {
+    if accounts.is_empty() || selected_models.is_empty() {
+        return 0;
+    }
+    let is_no_acc = |id: &str| -> bool {
+        let known = accounts.iter().any(|acc| {
+            acc.supported_models.is_some() && account_supports_model(acc, id)
+        });
+        known
+            && !accounts
+                .iter()
+                .any(|acc| acc.enabled && account_supports_model(acc, id))
+    };
+
+    collapse_provider_models(selected_models)
+        .iter()
+        .filter(|entry| entry.raw_ids.iter().any(|id| is_no_acc(id)))
+        .count()
+}
 
 fn is_chatgpt_editor(editor: &ProviderEditorState) -> bool {
     editor.preset_id.as_deref() == Some("chatgpt_subscription") || editor.protocol == "chatgpt"
+}
+
+fn is_grok_editor(editor: &ProviderEditorState) -> bool {
+    editor.preset_id.as_deref() == Some("grok_subscription") || editor.protocol == "grok"
 }
 
 fn clean_quota_label(label: &str) -> String {
@@ -67,10 +282,22 @@ pub fn render_subscription_section(
 ) -> Div {
     let locale = app.prefs.locale;
     let is_chatgpt = is_chatgpt_editor(editor);
-    let account_type = if is_chatgpt { "chatgpt" } else { "antigravity" };
+    let is_grok = is_grok_editor(editor);
+    let account_type = if is_chatgpt {
+        "chatgpt"
+    } else if is_grok {
+        "grok"
+    } else {
+        "antigravity"
+    };
     let now_ts = chrono::Utc::now().timestamp();
 
     let total_count = editor.sub_accounts.len();
+    let has_heterogeneous = pool_has_heterogeneous_tiers(
+        &editor.sub_accounts,
+        &editor.sub_quotas,
+        &editor.model_pool,
+    );
     let active_count = editor
         .sub_accounts
         .iter()
@@ -81,104 +308,11 @@ pub fn render_subscription_section(
         })
         .count();
 
-    let display_name = editor.name_input.read(cx).value().to_string();
-    let brand_name = if display_name.trim().is_empty() {
-        if is_chatgpt {
-            "ChatGPT".to_string()
-        } else {
-            "Antigravity".to_string()
-        }
-    } else {
-        display_name
-    };
-    let icon_key = editor.preset_id.as_deref();
-
     div()
         .flex()
         .flex_col()
-        .gap(px(12.0))
-        // 1. 顶部品牌与协议状态卡
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .px(px(12.0))
-                .py(px(10.0))
-                .rounded(px(8.0))
-                .bg(palette.card)
-                .border_1()
-                .border_color(palette.border)
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(10.0))
-                        .min_w_0()
-                        .child(render_brand_avatar(
-                            &brand_name,
-                            Some(editor.protocol.as_str()),
-                            icon_key,
-                            24.0,
-                            true,
-                            palette,
-                        ))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(8.0))
-                                .min_w_0()
-                                .child(
-                                    div()
-                                        .text_size(px(12.5))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(palette.foreground)
-                                        .truncate()
-                                        .child(brand_name),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(4.0))
-                                        .px(px(6.0))
-                                        .py(px(1.5))
-                                        .rounded(px(4.0))
-                                        .bg(palette.emerald_soft_bg)
-                                        .border_1()
-                                        .border_color(palette.emerald_soft_border)
-                                        .child(
-                                            div()
-                                                .size(px(5.0))
-                                                .rounded_full()
-                                                .bg(palette.emerald_text),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(px(10.5))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(palette.emerald_text)
-                                                .child(locale.pick("订阅", "Subscription")),
-                                        ),
-                                ),
-                        ),
-                )
-                .child(
-                    div()
-                        .px(px(6.0))
-                        .py(px(2.0))
-                        .rounded(px(4.0))
-                        .bg(palette.muted)
-                        .border_1()
-                        .border_color(palette.border_subtle)
-                        .text_size(px(10.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(palette.muted_foreground)
-                        .child("OAuth 2.0"),
-                ),
-        )
-        // 2. 授权账号池标题栏 + 操作按钮
+        .gap(px(10.0))
+        // 1. 授权账号池标题栏 + 操作按钮
         .child(
             div()
                 .flex()
@@ -242,7 +376,11 @@ pub fn render_subscription_section(
                                 div()
                                     .text_size(px(11.0))
                                     .text_color(palette.muted_foreground)
-                                    .child(locale.pick("· 自动轮询均衡", "· Round-robin")),
+                                    .child(if has_heterogeneous {
+                                        locale.pick("· 按模型能力路由", "· Routed by model tier")
+                                    } else {
+                                        locale.pick("· 自动轮询均衡", "· Round-robin")
+                                    }),
                             )
                         }),
                 )
@@ -253,7 +391,7 @@ pub fn render_subscription_section(
                             .flex()
                             .items_center()
                             .gap(px(6.0))
-                            .when(is_chatgpt, |row| {
+                            .when(is_chatgpt || is_grok, |row| {
                                 row.child(
                                     NativeButton::new(
                                         locale.pick("导入本地凭据", "Import Local"),
@@ -262,8 +400,12 @@ pub fn render_subscription_section(
                                     .outline()
                                     .xs()
                                     .disabled(editor.importing_codex || editor.connecting_oauth)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.editor_import_codex_account(cx);
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if is_grok {
+                                            this.editor_import_grok_account(cx);
+                                        } else {
+                                            this.editor_import_codex_account(cx);
+                                        }
                                     })),
                                 )
                             })
@@ -321,7 +463,15 @@ pub fn render_subscription_section(
         })
         // 3. 空账号引导卡片 或 已连接账号卡片列表
         .child(if total_count == 0 {
-            render_empty_accounts_card(editor, is_chatgpt, account_type, locale, palette, cx)
+            render_empty_accounts_card(
+                editor,
+                is_chatgpt,
+                is_grok,
+                account_type,
+                locale,
+                palette,
+                cx,
+            )
         } else {
             let mut list = div()
                 .w_full()
@@ -337,6 +487,7 @@ pub fn render_subscription_section(
                 list = list.child(render_account_row(
                     acc,
                     idx > 0,
+                    has_heterogeneous,
                     account_type,
                     now_ts,
                     editor,
@@ -352,6 +503,7 @@ pub fn render_subscription_section(
 fn render_empty_accounts_card(
     editor: &ProviderEditorState,
     is_chatgpt: bool,
+    is_grok: bool,
     account_type: &str,
     locale: Locale,
     palette: ThemePalette,
@@ -395,6 +547,11 @@ fn render_empty_accounts_card(
                         "连接 ChatGPT Plus / Pro / Team 账号，或直接导入本地 Codex CLI 登录凭据",
                         "Connect your ChatGPT subscription or import local Codex CLI credentials",
                     )
+                } else if is_grok {
+                    locale.pick(
+                        "连接 Grok / X 订阅账号，或直接导入本地 Grok CLI 登录凭据",
+                        "Connect your Grok subscription or import local Grok CLI credentials",
+                    )
                 } else {
                     locale.pick(
                         "授权 Google 账号以接入 Antigravity 官方订阅模型池",
@@ -402,7 +559,7 @@ fn render_empty_accounts_card(
                     )
                 }),
         )
-        .child(if is_chatgpt {
+        .child(if is_chatgpt || is_grok {
             div()
                 .flex()
                 .items_center()
@@ -411,14 +568,22 @@ fn render_empty_accounts_card(
                 .flex_wrap()
                 .child(
                     NativeButton::new(
-                        locale.pick("从本地 Codex 导入", "Import from Codex"),
+                        if is_grok {
+                            locale.pick("从本地 Grok 导入", "Import from Grok")
+                        } else {
+                            locale.pick("从本地 Codex 导入", "Import from Codex")
+                        },
                         palette,
                     )
                     .outline()
                     .sm()
                     .disabled(busy)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.editor_import_codex_account(cx);
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if is_grok {
+                            this.editor_import_grok_account(cx);
+                        } else {
+                            this.editor_import_codex_account(cx);
+                        }
                     })),
                 )
                 .child(
@@ -455,6 +620,7 @@ fn render_empty_accounts_card(
 fn render_account_row(
     acc: &SubscriptionAccount,
     has_top_border: bool,
+    has_heterogeneous: bool,
     account_type: &str,
     now_ts: i64,
     editor: &ProviderEditorState,
@@ -495,14 +661,15 @@ fn render_account_row(
             format!("Account {}", short)
         });
 
-    let plan_badge = acc
-        .plan_type
-        .as_deref()
-        .or_else(|| quota.and_then(|q| q.plan_type.as_deref()))
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
+    let plan_badge = resolve_account_plan(acc, quota);
+    let supported_model_count = if has_heterogeneous {
+        account_supported_logical_count(acc, &editor.model_pool)
+    } else {
+        None
+    };
 
     let toggle_acc_id = acc_id.clone();
+    let filter_acc_id = acc_id.clone();
     let next_enabled = !acc.enabled;
     let expand_acc_id = acc_id.clone();
     let delete_acc_id = acc_id.clone();
@@ -540,6 +707,7 @@ fn render_account_row(
                         )
                         .child(
                             div()
+                                .min_w_0()
                                 .text_size(px(12.0))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(palette.foreground)
@@ -547,35 +715,43 @@ fn render_account_row(
                                 .child(email_label),
                         )
                         .when_some(plan_badge, |el, plan| {
-                            let lower = plan.to_ascii_lowercase();
-                            let is_pro = lower.contains("pro")
-                                || lower.contains("team")
-                                || lower.contains("enterprise");
-                            let (bg, border, fg) = if is_pro {
-                                (
-                                    palette.blue_soft_bg,
-                                    palette.blue_soft_border,
-                                    palette.blue_text,
-                                )
-                            } else {
-                                (
-                                    palette.secondary,
-                                    palette.border_subtle,
-                                    palette.muted_foreground,
-                                )
-                            };
+                            el.child(render_plan_badge(plan, palette))
+                        })
+                        .when_some(supported_model_count, |el, cnt| {
+                            let target_acc_id = filter_acc_id.clone();
                             el.child(
                                 div()
+                                    .id(SharedString::from(format!("acc_model_cnt_{}", acc_id)))
+                                    .flex_shrink_0()
                                     .px(px(5.0))
                                     .py(px(1.0))
                                     .rounded(px(4.0))
-                                    .bg(bg)
-                                    .border_1()
-                                    .border_color(border)
+                                    .cursor_pointer()
                                     .text_size(px(10.0))
-                                    .text_color(fg)
-                                    .flex_shrink_0()
-                                    .child(plan.to_string()),
+                                    .text_color(palette.muted_foreground)
+                                    .hover(move |s| {
+                                        s.bg(palette.secondary).text_color(palette.foreground)
+                                    })
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            if let Some(ed) = this.editor.as_mut() {
+                                                ed.model_account_filter =
+                                                    ModelAccountFilter::Account(
+                                                        target_acc_id.clone(),
+                                                    );
+                                                ed.account_filter_picker_open = false;
+                                                ed.active_tab = EditorTab::Models;
+                                                cx.notify();
+                                            }
+                                        }),
+                                    )
+                                    .child(format!(
+                                        "{} {}",
+                                        cnt,
+                                        locale.pick("模型", "models")
+                                    )),
                             )
                         })
                         .when(auth_expired, |el| {
@@ -1018,4 +1194,103 @@ fn render_reset_credits_box(
                 this.editor_consume_reset_credit(acc_id.clone(), credit_id.clone(), cx);
             })),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_acc(
+        id: &str,
+        email: &str,
+        enabled: bool,
+        plan_type: Option<&str>,
+        models: Option<Vec<&str>>,
+    ) -> SubscriptionAccount {
+        SubscriptionAccount {
+            id: id.to_string(),
+            provider_id: "prov".to_string(),
+            account_type: "chatgpt".to_string(),
+            email: Some(email.to_string()),
+            access_token: "tok".to_string(),
+            refresh_token: None,
+            expires_at: 9_999_999_999,
+            cooldown_until: 0,
+            enabled,
+            plan_type: plan_type.map(str::to_string),
+            supported_models: models.map(|v| v.into_iter().map(str::to_string).collect()),
+            auth_invalid: false,
+            created_at: "now".to_string(),
+            updated_at: "now".to_string(),
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn heterogeneous_tier_and_coverage_detection() {
+        let pool = vec![
+            "gpt-5".to_string(),
+            "gpt-6-pro-only".to_string(),
+            "gpt-extra".to_string(),
+        ];
+        let quotas = HashMap::new();
+
+        // 同等级、相同模型子集 -> 非异构
+        let same = vec![
+            sample_acc("a1", "a1@ex.com", true, Some("Plus"), Some(vec!["gpt-5"])),
+            sample_acc("a2", "a2@ex.com", true, Some("Plus"), Some(vec!["gpt-5"])),
+        ];
+        assert!(!pool_has_heterogeneous_tiers(&same, &quotas, &pool));
+
+        // 混池：Plus + Pro
+        let mixed = vec![
+            sample_acc("a1", "plus@ex.com", true, Some("Plus"), Some(vec!["gpt-5"])),
+            sample_acc(
+                "a2",
+                "pro@ex.com",
+                true,
+                Some("Pro"),
+                Some(vec!["gpt-5", "gpt-6-pro-only"]),
+            ),
+        ];
+        assert!(pool_has_heterogeneous_tiers(&mixed, &quotas, &pool));
+
+        let cov_common = compute_model_coverage(&mixed, &quotas, &["gpt-5".to_string()]);
+        assert_eq!(cov_common.supported_enabled, 2);
+        assert_eq!(cov_common.total_enabled, 2);
+        assert_eq!(cov_common.exclusive_plan, None);
+
+        let cov_pro = compute_model_coverage(&mixed, &quotas, &["gpt-6-pro-only".to_string()]);
+        assert_eq!(cov_pro.supported_enabled, 1);
+        assert_eq!(cov_pro.total_enabled, 2);
+        assert_eq!(cov_pro.exclusive_plan.as_deref(), Some("Pro"));
+        assert_eq!(cov_pro.supported_labels, vec!["pro@ex.com (Pro)"]);
+
+        // 若独占账号没有确认等级（plan_type = None），exclusive_plan 必须回落 None，只按比例显示
+        let unknown_tier = vec![
+            sample_acc("a1", "one@ex.com", true, None, Some(vec!["gpt-5"])),
+            sample_acc("a2", "two@ex.com", true, None, Some(vec!["gpt-5", "gpt-6-pro-only"])),
+        ];
+        assert!(pool_has_heterogeneous_tiers(&unknown_tier, &quotas, &pool));
+        let cov_unknown =
+            compute_model_coverage(&unknown_tier, &quotas, &["gpt-6-pro-only".to_string()]);
+        assert_eq!(cov_unknown.exclusive_plan, None);
+        assert_eq!(cov_unknown.supported_enabled, 1);
+        assert_eq!(cov_unknown.supported_labels, vec!["two@ex.com"]);
+    }
+
+    #[::core::prelude::v1::test]
+    fn counts_unsupported_selected_models_when_high_tier_disabled() {
+        let accounts = vec![
+            sample_acc("a1", "plus@ex.com", true, Some("Plus"), Some(vec!["gpt-5"])),
+            sample_acc(
+                "a2",
+                "pro@ex.com",
+                false,
+                Some("Pro"),
+                Some(vec!["gpt-5", "gpt-6-pro-only"]),
+            ),
+        ];
+        let selected = vec!["gpt-5".to_string(), "gpt-6-pro-only".to_string()];
+        assert_eq!(count_unsupported_selected_models(&accounts, &selected), 1);
+    }
 }

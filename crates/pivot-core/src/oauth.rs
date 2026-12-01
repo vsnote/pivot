@@ -16,6 +16,16 @@ pub const OPENAI_CODEX_CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
 pub const OPENAI_REDIRECT_URI: &str = "http://localhost:1455/auth/callback";
 pub const OPENAI_OAUTH_PORT: u16 = 1455;
 
+pub const GROK_OAUTH_ISSUER: &str = "https://auth.x.ai";
+pub const GROK_AUTHORIZE_URL: &str = "https://auth.x.ai/oauth2/authorize";
+pub const GROK_TOKEN_URL: &str = "https://auth.x.ai/oauth2/token";
+pub const GROK_USERINFO_URL: &str = "https://auth.x.ai/oauth2/userinfo";
+pub const GROK_OAUTH_CLIENT_ID: &str = "b1a00492-073a-47ea-816f-4c329264a828";
+pub const GROK_OAUTH_SCOPES: &str =
+    "openid profile email offline_access grok-cli:access api:access";
+pub const GROK_CLI_CHAT_PROXY_BASE_URL: &str = "https://cli-chat-proxy.grok.com/v1";
+pub const GROK_CLIENT_VERSION_FALLBACK: &str = "1.0.97";
+
 pub struct PkcePair {
     pub verifier: String,
     pub challenge: String,
@@ -894,23 +904,41 @@ pub async fn fetch_chatgpt_models(
     ])
 }
 
-/// 规范化 ChatGPT 订阅套餐类型标识
+/// 规范化 ChatGPT 订阅套餐类型标识（仅映射明确已知官方套餐，未知标识返回 None）
 pub fn format_chatgpt_plan_type(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
     }
-    let normalized = match trimmed.to_lowercase().as_str() {
-        "pro" => "Pro".to_string(),
-        "prolite" | "pro_lite" | "pro-lite" => "Pro Lite".to_string(),
-        "plus" => "Plus".to_string(),
-        "team" => "Team".to_string(),
-        "enterprise" => "Enterprise".to_string(),
-        "edu" => "Edu".to_string(),
-        "free" => "Free".to_string(),
-        _ => trimmed.to_string(),
-    };
-    Some(normalized)
+    match trimmed.to_lowercase().as_str() {
+        "pro" => Some("Pro".to_string()),
+        "prolite" | "pro_lite" | "pro-lite" => Some("Pro Lite".to_string()),
+        "plus" => Some("Plus".to_string()),
+        "go" => Some("Go".to_string()),
+        "team" => Some("Team".to_string()),
+        "enterprise" => Some("Enterprise".to_string()),
+        "edu" => Some("Edu".to_string()),
+        "free" => Some("Free".to_string()),
+        _ => None,
+    }
+}
+
+/// 从 ChatGPT `/accounts/check/v4-2023-04-27` 响应中安全提取当前账号套餐类型
+pub fn extract_chatgpt_accounts_check_plan_type(json: &serde_json::Value) -> Option<String> {
+    let accs = json["accounts"].as_object()?;
+    if let Some(default_acc) = accs.get("default") {
+        return default_acc["account"]["plan_type"]
+            .as_str()
+            .and_then(format_chatgpt_plan_type);
+    }
+    if accs.len() == 1 {
+        if let Some(only) = accs.values().next() {
+            return only["account"]["plan_type"]
+                .as_str()
+                .and_then(format_chatgpt_plan_type);
+        }
+    }
+    None
 }
 
 /// 探测 ChatGPT 账号当前的订阅套餐类型
@@ -944,15 +972,8 @@ pub async fn fetch_chatgpt_plan_type(
     {
         if res.status().is_success() {
             if let Ok(json) = res.json::<serde_json::Value>().await {
-                if let Some(accs) = json["accounts"].as_object() {
-                    if let Some(first) = accs.values().next() {
-                        if let Some(pt) = first["account"]["plan_type"]
-                            .as_str()
-                            .and_then(format_chatgpt_plan_type)
-                        {
-                            return Some(pt);
-                        }
-                    }
+                if let Some(pt) = extract_chatgpt_accounts_check_plan_type(&json) {
+                    return Some(pt);
                 }
             }
         }
@@ -1120,17 +1141,10 @@ pub async fn fetch_chatgpt_quota(
         if let Ok(res) = resp {
             if res.status().is_success() {
                 if let Ok(json) = res.json::<serde_json::Value>().await {
-                    if let Some(accs) = json["accounts"].as_object() {
-                        if let Some(first) = accs.values().next() {
-                            if let Some(pt_norm) = first["account"]["plan_type"]
-                                .as_str()
-                                .and_then(format_chatgpt_plan_type)
-                            {
-                                plan_name = format!("ChatGPT {} 订阅 (有效)", pt_norm);
-                                if detected_plan_type.is_none() {
-                                    detected_plan_type = Some(pt_norm);
-                                }
-                            }
+                    if let Some(pt_norm) = extract_chatgpt_accounts_check_plan_type(&json) {
+                        plan_name = format!("ChatGPT {} 订阅 (有效)", pt_norm);
+                        if detected_plan_type.is_none() {
+                            detected_plan_type = Some(pt_norm);
                         }
                     }
                 }
@@ -1449,10 +1463,10 @@ pub async fn ensure_or_refresh_account_token(
         return Ok(account);
     };
 
-    let refresh_res = if account.account_type == "chatgpt" {
-        refresh_chatgpt_token(http_client, &rt).await
-    } else {
-        refresh_antigravity_token(http_client, &rt).await
+    let refresh_res = match account.account_type.as_str() {
+        "chatgpt" => refresh_chatgpt_token(http_client, &rt).await,
+        "grok" => refresh_grok_token(http_client, &rt).await,
+        _ => refresh_antigravity_token(http_client, &rt).await,
     };
 
     match refresh_res {
@@ -1801,10 +1815,12 @@ pub fn handle_account_model_unsupported(
     let base_clone = base_url.to_string();
 
     tokio::spawn(async move {
-        let fetched_res = if acc_clone.account_type == "chatgpt" {
-            fetch_chatgpt_account_models(&client_clone, &acc_clone.access_token).await
-        } else {
-            fetch_antigravity_models(&client_clone, &acc_clone.access_token, &base_clone).await
+        let fetched_res = match acc_clone.account_type.as_str() {
+            "chatgpt" => fetch_chatgpt_account_models(&client_clone, &acc_clone.access_token).await,
+            "grok" => {
+                fetch_grok_account_models(&client_clone, &acc_clone.access_token, &base_clone).await
+            }
+            _ => fetch_antigravity_models(&client_clone, &acc_clone.access_token, &base_clone).await,
         };
         let mut models = match fetched_res {
             Ok(list) => list,
@@ -1821,6 +1837,84 @@ pub fn handle_account_model_unsupported(
         models.retain(|m| !m.eq_ignore_ascii_case(&model_clone));
         let _ = db_clone.set_account_supported_models_exact(&acc_clone.id, &models);
     });
+}
+
+fn normalize_antigravity_tier(tier_obj: &serde_json::Value, allow_free: bool) -> Option<String> {
+    let id = tier_obj["id"].as_str().unwrap_or("").trim().to_ascii_lowercase();
+    let name = tier_obj["name"].as_str().unwrap_or("").trim().to_ascii_lowercase();
+    if id.is_empty() && name.is_empty() {
+        return None;
+    }
+    let has = |kw: &str| id.contains(kw) || name.contains(kw);
+    if has("ultra") {
+        Some("Ultra".to_string())
+    } else if has("pro") {
+        Some("Pro".to_string())
+    } else if has("enterprise") {
+        Some("Enterprise".to_string())
+    } else if has("standard") {
+        Some("Standard".to_string())
+    } else if allow_free && (id == "free-tier" || id == "free" || name.contains("free")) {
+        Some("Free".to_string())
+    } else {
+        None
+    }
+}
+
+/// 从 `v1internal:loadCodeAssist` 响应中精准解析 Antigravity 订阅等级（优先 `paidTier`，未知返回 `None`）
+pub fn parse_antigravity_plan_type(json: &serde_json::Value) -> Option<String> {
+    normalize_antigravity_tier(&json["paidTier"], false)
+        .or_else(|| normalize_antigravity_tier(&json["currentTier"], true))
+}
+
+/// 探测 Antigravity 账号当前的订阅等级，失败或无法确认时严格返回 `None`
+pub async fn fetch_antigravity_plan_type(
+    client: &reqwest::Client,
+    access_token: &str,
+    base_url: &str,
+) -> Option<String> {
+    let clean_base = base_url.trim().trim_end_matches('/');
+    let mut bases = Vec::new();
+    if !clean_base.is_empty() {
+        bases.push(clean_base.to_string());
+    }
+    for fallback in [
+        "https://cloudcode-pa.googleapis.com",
+        "https://daily-cloudcode-pa.googleapis.com",
+    ] {
+        if !bases.iter().any(|b| b == fallback) {
+            bases.push(fallback.to_string());
+        }
+    }
+
+    for b in bases {
+        let endpoint = format!("{}/v1internal:loadCodeAssist", b);
+        let resp = client
+            .post(&endpoint)
+            .header("authorization", format!("Bearer {}", access_token))
+            .header("user-agent", antigravity_user_agent())
+            .header("content-type", "application/json")
+            .json(&serde_json::json!({
+                "metadata": {
+                    "ideType": "ANTIGRAVITY"
+                }
+            }))
+            .timeout(Duration::from_secs(5))
+            .send()
+            .await;
+
+        if let Ok(res) = resp {
+            if res.status().is_success() {
+                if let Ok(json) = res.json::<serde_json::Value>().await {
+                    if let Some(plan) = parse_antigravity_plan_type(&json) {
+                        return Some(plan);
+                    }
+                }
+            }
+        }
+    }
+
+    None
 }
 
 /// 向 Google Antigravity / Cloud Code 请求当前账号可用的模型列表
@@ -1938,27 +2032,33 @@ pub async fn fetch_antigravity_models(
 }
 
 /// 将 Antigravity 模型按家族优先级、同源基础型号及推理档位 (Minimal -> Low -> Medium -> High -> XHigh) 聚类排序
-pub(crate) fn sort_antigravity_models(models: &mut [String]) {
+pub fn sort_antigravity_models(models: &mut [String]) {
     let priority_bucket = |id: &str| -> u8 {
         let s = id.to_lowercase();
         if s.contains("claude-sonnet") {
             0
         } else if s.contains("claude-opus") {
             1
-        } else if s.contains("gemini-2.5-pro") {
+        } else if s.contains("gemini-4") {
             2
-        } else if s.contains("gemini-3-flash") {
+        } else if s.contains("gemini-3") && s.contains("pro") {
             3
-        } else if s.contains("gemini-2.5-flash-thinking") {
+        } else if s.contains("gemini-2.5-pro") {
             4
-        } else if s.contains("gemini-2.5-flash") {
+        } else if s.contains("gemini-3") && s.contains("flash") && !s.contains("lite") {
             5
-        } else if s.contains("gemini-3.1-flash-lite") {
+        } else if s.contains("gemini-2.5-flash-thinking") {
             6
-        } else if s.contains("gpt-oss") {
+        } else if s.contains("gemini-2.5-flash") && !s.contains("lite") {
             7
-        } else if s.contains("claude") {
+        } else if s.contains("gemini-3") && s.contains("lite") {
+            8
+        } else if s.contains("gemini-2.5-flash-lite") {
+            9
+        } else if s.contains("gpt-oss") {
             10
+        } else if s.contains("claude") {
+            11
         } else if s.contains("gemini") {
             20
         } else {
@@ -2265,6 +2365,898 @@ pub async fn fetch_antigravity_quota(
     } else {
         last_err
     })
+}
+
+static GROK_VERSION_CACHE: std::sync::OnceLock<std::sync::Mutex<(String, i64)>> =
+    std::sync::OnceLock::new();
+
+fn parse_semver_triplet(ver: &str) -> Option<(u64, u64, u64)> {
+    let core = ver.split('-').next()?.trim();
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next()?.parse::<u64>().ok()?;
+    let patch = parts.next()?.parse::<u64>().ok()?;
+    Some((major, minor, patch))
+}
+
+fn is_acceptable_grok_cli_version(ver: &str) -> bool {
+    parse_semver_triplet(ver).is_some_and(|t| t >= (1, 0, 13))
+}
+
+fn detect_local_grok_cli_version() -> Option<String> {
+    let bin_name = if cfg!(windows) { "grok.exe" } else { "grok" };
+    let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            candidates.push(dir.join(bin_name));
+        }
+    }
+    if let Some(home) =
+        dirs::home_dir().or_else(|| std::env::var("HOME").ok().map(std::path::PathBuf::from))
+    {
+        candidates.push(home.join(".grok").join("bin").join(bin_name));
+        candidates.push(home.join(".local").join("bin").join(bin_name));
+    }
+    #[cfg(not(windows))]
+    {
+        candidates.push(std::path::PathBuf::from("/opt/homebrew/bin/grok"));
+        candidates.push(std::path::PathBuf::from("/usr/local/bin/grok"));
+    }
+
+    for bin in candidates {
+        if !bin.is_file() {
+            continue;
+        }
+        if let Ok(output) = std::process::Command::new(&bin).arg("--version").output() {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let combined = format!("{} {}", stdout.trim(), stderr.trim());
+            if let Some(ver) = extract_semver_token(combined.trim()) {
+                if is_acceptable_grok_cli_version(&ver) {
+                    return Some(ver);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// 获取当前 Grok CLI 客户端版本号（优先本地 `grok --version` 或 npm 缓存，最低满足 1.0.13 要求）
+pub fn grok_client_version() -> String {
+    let cache = GROK_VERSION_CACHE.get_or_init(|| {
+        let initial = detect_local_grok_cli_version()
+            .unwrap_or_else(|| GROK_CLIENT_VERSION_FALLBACK.to_string());
+        std::sync::Mutex::new((initial, 0))
+    });
+    cache.lock().unwrap().0.clone()
+}
+
+/// 若超过 3 小时未刷新，则尝试从 npm registry 异步同步最新 `@xai-official/grok` 版本号（失败静默保留现有版本）
+pub async fn maybe_refresh_grok_client_version(client: &reqwest::Client) {
+    let now_sec = chrono::Utc::now().timestamp();
+    {
+        let _ = grok_client_version();
+        if let Some(cache) = GROK_VERSION_CACHE.get() {
+            let guard = cache.lock().unwrap();
+            if guard.1 > 0 && now_sec - guard.1 < 10_800 {
+                return;
+            }
+        }
+    }
+
+    if let Ok(resp) = client
+        .get("https://registry.npmjs.org/@xai-official/grok/latest")
+        .header("accept", "application/json")
+        .timeout(Duration::from_secs(5))
+        .send()
+        .await
+    {
+        if resp.status().is_success() {
+            if let Ok(json) = resp.json::<serde_json::Value>().await {
+                if let Some(ver) = json["version"].as_str().map(str::trim) {
+                    if is_acceptable_grok_cli_version(ver) {
+                        if let Some(cache) = GROK_VERSION_CACHE.get() {
+                            let mut guard = cache.lock().unwrap();
+                            guard.0 = ver.to_string();
+                            guard.1 = now_sec;
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(cache) = GROK_VERSION_CACHE.get() {
+        cache.lock().unwrap().1 = now_sec;
+    }
+}
+
+pub fn grok_user_agent() -> String {
+    format!("xai-grok-workspace/{}", grok_client_version())
+}
+
+/// 统一构造 Grok Build CLI Proxy 所需鉴权与客户端版本请求头（避免 HTTP 426 版本拒绝）
+pub fn apply_grok_cli_headers(
+    mut builder: reqwest::RequestBuilder,
+    access_token: &str,
+    session_id: Option<&str>,
+) -> reqwest::RequestBuilder {
+    let ver = grok_client_version();
+    builder = builder
+        .header("authorization", format!("Bearer {}", access_token.trim()))
+        .header("X-XAI-Token-Auth", "xai-grok-cli")
+        .header("x-grok-client-version", &ver)
+        .header("x-grok-client-identifier", "grok-shell")
+        .header("x-authenticateresponse", "authenticate-response")
+        .header("user-agent", format!("xai-grok-workspace/{}", ver));
+    if let Some(sid) = session_id.map(str::trim).filter(|s| !s.is_empty()) {
+        builder = builder.header("x-grok-conv-id", sid);
+    }
+    builder
+}
+
+/// 解析 Grok 上游基地址并拼接目标后缀（默认 https://cli-chat-proxy.grok.com/v1）
+pub fn resolve_grok_proxy_url(base_url: &str, suffix: &str) -> String {
+    let trimmed = base_url.trim().trim_end_matches('/');
+    let base = if trimmed.is_empty() {
+        GROK_CLI_CHAT_PROXY_BASE_URL
+    } else {
+        trimmed
+    };
+    let clean_suffix = if suffix.starts_with('/') {
+        suffix.to_string()
+    } else {
+        format!("/{}", suffix)
+    };
+    if base.ends_with(&clean_suffix) {
+        return base.to_string();
+    }
+    if let Ok(parsed) = reqwest::Url::parse(base) {
+        let path = parsed.path().trim_end_matches('/');
+        if path.is_empty() || path == "/api" {
+            return format!("{}/v1{}", base, clean_suffix);
+        }
+    }
+    format!("{}{}", base, clean_suffix)
+}
+
+fn decode_jwt_identity(token: &str) -> (Option<String>, Option<String>) {
+    let mut parts = token.split('.');
+    let _header = parts.next();
+    let Some(payload) = parts.next() else {
+        return (None, None);
+    };
+    let padded = payload.trim_end_matches('=');
+    let Ok(raw) = URL_SAFE_NO_PAD.decode(padded) else {
+        return (None, None);
+    };
+    let Ok(claims) = serde_json::from_slice::<serde_json::Value>(&raw) else {
+        return (None, None);
+    };
+    let email = claims["email"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let sub = claims["sub"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    (email, sub)
+}
+
+/// 绑定动态空闲 loopback 端口用于 Grok OAuth2 PKCE 回调，返回 `(listener, redirect_uri)`
+pub async fn bind_grok_callback_listener() -> Result<(TcpListener, String), String> {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .map_err(|e| format!("无法绑定本地 Grok OAuth 回调端口: {}", e))?;
+    let port = listener
+        .local_addr()
+        .map_err(|e| format!("读取本地 OAuth 端口失败: {}", e))?
+        .port();
+    Ok((listener, format!("http://127.0.0.1:{}/callback", port)))
+}
+
+/// 生成 Grok OAuth2 PKCE 授权链接
+pub fn build_grok_auth_url(pkce: &PkcePair, state: &str, redirect_uri: &str) -> String {
+    format!(
+        "{}?client_id={}&redirect_uri={}&response_type=code&scope={}&code_challenge={}&code_challenge_method=S256&state={}",
+        GROK_AUTHORIZE_URL,
+        url_encode(GROK_OAUTH_CLIENT_ID),
+        url_encode(redirect_uri),
+        url_encode(GROK_OAUTH_SCOPES),
+        url_encode(&pkce.challenge),
+        url_encode(state),
+    )
+}
+
+fn write_oauth_html_response(status_line: &str, html_body: &str) -> Vec<u8> {
+    format!(
+        "HTTP/1.1 {}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        status_line,
+        html_body.len(),
+        html_body
+    )
+    .into_bytes()
+}
+
+/// 在已绑定的本地 loopback 端口上等待 Grok OAuth 回调授权码
+pub async fn listen_for_grok_code(
+    listener: TcpListener,
+    expected_state: &str,
+    timeout_secs: u64,
+) -> Result<String, String> {
+    let receive_fut = async {
+        loop {
+            let (mut socket, _) = listener
+                .accept()
+                .await
+                .map_err(|e| format!("接收 Grok OAuth 连接失败: {}", e))?;
+
+            let mut buf = [0u8; 4096];
+            let n = socket
+                .read(&mut buf)
+                .await
+                .map_err(|e| format!("读取 OAuth 请求失败: {}", e))?;
+            let request = String::from_utf8_lossy(&buf[..n]);
+
+            if let Some(first_line) = request.lines().next() {
+                let parts: Vec<&str> = first_line.split_whitespace().collect();
+                if parts.len() >= 2 {
+                    let path = parts[1];
+                    if path.starts_with("/callback") {
+                        let query = path.split_once('?').map(|x| x.1).unwrap_or("");
+                        let mut code = None;
+                        let mut state = None;
+                        let mut err_param = None;
+                        let mut err_desc = None;
+
+                        for pair in query.split('&') {
+                            if let Some((k, v)) = pair.split_once('=') {
+                                match k {
+                                    "code" => code = Some(url_decode(v)),
+                                    "state" => state = Some(url_decode(v)),
+                                    "error" => err_param = Some(url_decode(v)),
+                                    "error_description" => err_desc = Some(url_decode(v)),
+                                    _ => {}
+                                }
+                            }
+                        }
+
+                        if let Some(err) = err_param.filter(|s| !s.trim().is_empty()) {
+                            let detail = err_desc
+                                .filter(|s| !s.trim().is_empty())
+                                .map(|d| format!("{}: {}", err, d))
+                                .unwrap_or(err);
+                            let err_html = "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>Pivot 授权失败</title></head><body><h2>Grok 授权失败</h2><p>请返回 Pivot 检查错误提示并重试。</p></body></html>";
+                            let resp = write_oauth_html_response("400 Bad Request", err_html);
+                            let _ = socket.write_all(&resp).await;
+                            let _ = socket.flush().await;
+                            return Err(format!("Grok OAuth 授权失败: {}", detail));
+                        }
+
+                        if state.as_deref() != Some(expected_state) {
+                            let err_html = "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>Pivot 授权失败</title></head><body><h2>授权校验失败</h2><p>State 缺失或不匹配，请回到 Pivot 重新发起授权。</p></body></html>";
+                            let resp = write_oauth_html_response("400 Bad Request", err_html);
+                            let _ = socket.write_all(&resp).await;
+                            let _ = socket.flush().await;
+                            return Err("OAuth State 缺失或校验失败，可能存在 CSRF 风险".to_string());
+                        }
+
+                        let Some(valid_code) = code.filter(|c| !c.trim().is_empty()) else {
+                            let err_html = "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>Pivot 授权失败</title></head><body><h2>授权失败</h2><p>回调中未找到授权码，请重新发起授权。</p></body></html>";
+                            let resp = write_oauth_html_response("400 Bad Request", err_html);
+                            let _ = socket.write_all(&resp).await;
+                            let _ = socket.flush().await;
+                            return Err("Grok OAuth 回调中未找到授权码 code".to_string());
+                        };
+
+                        let html_body = r#"<!DOCTYPE html>
+<html>
+<head><meta charset="utf-8"><title>Pivot 授权成功</title></head>
+<body style="font-family:-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,Helvetica,Arial,sans-serif;display:flex;flex-direction:column;align-items:center;justify-content:center;height:80vh;background:#fafafa;color:#18181b;">
+  <div style="background:#fff;padding:40px;border-radius:12px;box-shadow:0 4px 20px rgba(0,0,0,0.08);text-align:center;max-width:400px;">
+    <div style="width:48px;height:48px;background:#10b981;border-radius:50%;display:flex;align-items:center;justify-content:center;margin:0 auto 16px;color:#fff;font-size:24px;">✓</div>
+    <h2 style="margin:0 0 8px;font-size:20px;font-weight:600;">授权成功</h2>
+    <p style="margin:0 0 20px;color:#71717a;font-size:14px;">您的 Grok 订阅账号已成功连接至 Pivot，现在可以关闭此标签页。</p>
+  </div>
+</body>
+</html>"#;
+
+                        let resp = write_oauth_html_response("200 OK", html_body);
+                        let _ = socket.write_all(&resp).await;
+                        let _ = socket.flush().await;
+
+                        return Ok(valid_code);
+                    }
+                }
+            }
+        }
+    };
+
+    tokio::time::timeout(Duration::from_secs(timeout_secs), receive_fut)
+        .await
+        .map_err(|_| "Grok OAuth 登录超时，请在浏览器中完成授权并重试".to_string())?
+}
+
+async fn fetch_grok_userinfo_identity(
+    client: &reqwest::Client,
+    access_token: &str,
+) -> Option<String> {
+    let resp = client
+        .get(GROK_USERINFO_URL)
+        .header("authorization", format!("Bearer {}", access_token.trim()))
+        .header("accept", "application/json")
+        .timeout(Duration::from_secs(8))
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let json = resp.json::<serde_json::Value>().await.ok()?;
+    json["email"]
+        .as_str()
+        .or_else(|| json["name"].as_str())
+        .or_else(|| json["sub"].as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+/// 用授权码向 xAI `auth.x.ai` 换取 Token 并解析用户身份标识
+pub async fn exchange_grok_code(
+    client: &reqwest::Client,
+    code: &str,
+    pkce_verifier: &str,
+    redirect_uri: &str,
+) -> Result<TokenResponse, String> {
+    let params = [
+        ("client_id", GROK_OAUTH_CLIENT_ID),
+        ("code", code),
+        ("code_verifier", pkce_verifier),
+        ("grant_type", "authorization_code"),
+        ("redirect_uri", redirect_uri),
+    ];
+
+    let resp = client
+        .post(GROK_TOKEN_URL)
+        .form(&params)
+        .header("accept", "application/json")
+        .send()
+        .await
+        .map_err(|e| format!("请求 xAI Token 端点失败: {}", e))?;
+
+    if !resp.status().is_success() {
+        let err_body = resp.text().await.unwrap_or_default();
+        return Err(format!("换取 Grok Token 失败: {}", err_body));
+    }
+
+    let json: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("解析 Grok Token 响应失败: {}", e))?;
+
+    let access_token = json["access_token"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "响应中缺少 access_token".to_string())?
+        .to_string();
+
+    let refresh_token = json["refresh_token"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let expires_in = json["expires_in"].as_i64().unwrap_or(21_600);
+
+    let (id_email, id_sub) = json["id_token"]
+        .as_str()
+        .map(decode_jwt_identity)
+        .unwrap_or((None, None));
+    let (acc_email, acc_sub) = decode_jwt_identity(&access_token);
+
+    let mut email = id_email.or(acc_email);
+    if email.is_none() {
+        email = fetch_grok_userinfo_identity(client, &access_token).await;
+    }
+    if email.is_none() {
+        email = id_sub.or(acc_sub);
+    }
+
+    Ok(TokenResponse {
+        access_token,
+        refresh_token,
+        expires_in,
+        email,
+    })
+}
+
+/// 刷新 Grok OAuth Token（xAI 刷新令牌一次性轮换，必须保留新返回的 refresh_token）
+pub async fn refresh_grok_token(
+    client: &reqwest::Client,
+    refresh_token: &str,
+) -> Result<(String, Option<String>, i64), String> {
+    let params = [
+        ("client_id", GROK_OAUTH_CLIENT_ID),
+        ("grant_type", "refresh_token"),
+        ("refresh_token", refresh_token),
+    ];
+
+    let resp = client
+        .post(GROK_TOKEN_URL)
+        .form(&params)
+        .header("accept", "application/json")
+        .send()
+        .await
+        .map_err(|e| format!("刷新 Grok Token 请求失败: {}", e))?;
+
+    if !resp.status().is_success() {
+        let err_body = resp.text().await.unwrap_or_default();
+        return Err(format!("刷新 Grok Token 失败: {}", err_body));
+    }
+
+    let json: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("解析刷新 Grok Token 响应失败: {}", e))?;
+
+    let access_token = json["access_token"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "刷新响应缺少 access_token".to_string())?
+        .to_string();
+
+    let new_refresh_token = json["refresh_token"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let expires_in = json["expires_in"].as_i64().unwrap_or(21_600);
+
+    Ok((access_token, new_refresh_token, expires_in))
+}
+
+fn resolve_grok_auth_file_path() -> Result<std::path::PathBuf, String> {
+    if let Some(custom) = std::env::var_os("GROK_HOME") {
+        let p = std::path::PathBuf::from(custom);
+        if !p.as_os_str().is_empty() {
+            return Ok(p.join("auth.json"));
+        }
+    }
+    let home = dirs::home_dir()
+        .or_else(|| std::env::var("HOME").ok().map(std::path::PathBuf::from))
+        .ok_or_else(|| "无法获取用户主目录".to_string())?;
+    Ok(home.join(".grok").join("auth.json"))
+}
+
+/// 解析 `~/.grok/auth.json` 内容，提取可用的 Grok OAuth 会话凭据（兼容官方 AuthStore 与扁平 OAuth 格式）
+pub fn parse_local_grok_auth_json(content: &str) -> Result<TokenResponse, String> {
+    let json: serde_json::Value =
+        serde_json::from_str(content).map_err(|e| format!("解析 ~/.grok/auth.json 失败: {}", e))?;
+
+    if let Some(access_token) = json["access_token"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let refresh_token = json["refresh_token"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let expires_in = json["expires_in"].as_i64().unwrap_or(21_600);
+        let (acc_email, acc_sub) = decode_jwt_identity(access_token);
+        let email = json["email"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or(acc_email)
+            .or(acc_sub);
+        return Ok(TokenResponse {
+            access_token: access_token.to_string(),
+            refresh_token,
+            expires_in,
+            email,
+        });
+    }
+
+    let Some(obj) = json.as_object() else {
+        return Err("~/.grok/auth.json 格式无效：预期 JSON 对象".to_string());
+    };
+
+    let now_sec = chrono::Utc::now().timestamp();
+    let mut best_entry: Option<(i64, TokenResponse)> = None;
+    let mut saw_api_key_only = false;
+
+    for (scope, entry) in obj {
+        let Some(key) = entry["key"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let auth_mode = entry["auth_mode"]
+            .as_str()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        let issuer = entry["oidc_issuer"]
+            .as_str()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+
+        if scope == "xai::api_key" || auth_mode == "api_key" {
+            saw_api_key_only = true;
+            continue;
+        }
+        if auth_mode == "external" && !issuer.contains("x.ai") {
+            continue;
+        }
+        if auth_mode != "oidc" && auth_mode != "external" && auth_mode != "web_login" {
+            continue;
+        }
+
+        let refresh_token = entry["refresh_token"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+
+        let exp_ts = entry["expires_at"]
+            .as_str()
+            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+            .map(|dt| dt.timestamp());
+        let create_ts = entry["create_time"]
+            .as_str()
+            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+            .map(|dt| dt.timestamp())
+            .unwrap_or(0);
+
+        let expires_in = exp_ts
+            .map(|ts| (ts - now_sec).max(60))
+            .unwrap_or(86400 * 30);
+
+        let (jwt_email, jwt_sub) = decode_jwt_identity(key);
+        let email = entry["email"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or(jwt_email)
+            .or_else(|| {
+                entry["team_name"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            })
+            .or_else(|| {
+                entry["user_id"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            })
+            .or(jwt_sub);
+
+        let score = exp_ts.unwrap_or(create_ts);
+        let candidate = TokenResponse {
+            access_token: key.to_string(),
+            refresh_token,
+            expires_in,
+            email,
+        };
+        if best_entry
+            .as_ref()
+            .is_none_or(|(prev_score, _)| score > *prev_score)
+        {
+            best_entry = Some((score, candidate));
+        }
+    }
+
+    if let Some((_, token)) = best_entry {
+        return Ok(token);
+    }
+
+    if saw_api_key_only {
+        return Err(
+            "本地 ~/.grok/auth.json 中仅找到 API Key，未找到 OAuth 订阅登录凭据；请先运行 grok login，或直接在 Pivot 中使用「网页授权登录」"
+                .to_string(),
+        );
+    }
+
+    Err(
+        "本地 ~/.grok/auth.json 中未找到有效的 Grok OAuth 登录凭据，请先运行 grok login 或使用网页授权登录"
+            .to_string(),
+    )
+}
+
+/// 读取本地已登录的 `~/.grok/auth.json` 凭据
+pub async fn import_local_grok_account(client: &reqwest::Client) -> Result<TokenResponse, String> {
+    let auth_file = resolve_grok_auth_file_path()?;
+    if !auth_file.exists() {
+        return Err(
+            "未在 ~/.grok/auth.json 找到本地 Grok 凭证，请先在终端运行 grok login 或使用网页授权登录"
+                .to_string(),
+        );
+    }
+
+    let content = std::fs::read_to_string(&auth_file)
+        .map_err(|e| format!("读取 ~/.grok/auth.json 失败: {}", e))?;
+    let mut parsed = parse_local_grok_auth_json(&content)?;
+
+    if parsed
+        .email
+        .as_deref()
+        .is_none_or(|s| !s.contains('@'))
+    {
+        if let Some(remote_identity) = fetch_grok_userinfo_identity(client, &parsed.access_token).await {
+            if remote_identity.contains('@') || parsed.email.is_none() {
+                parsed.email = Some(remote_identity);
+            }
+        }
+    }
+
+    Ok(parsed)
+}
+
+fn is_supported_grok_gateway_model(id: &str) -> bool {
+    let lower = id.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    if crate::provider_models::is_non_chat_model_id(&lower) {
+        return false;
+    }
+    !(lower.contains("video")
+        || lower.contains("voice")
+        || lower.ends_with("-stt")
+        || lower == "stt")
+}
+
+/// 严格从 Grok Build / cli-chat-proxy `/models` 接口拉取当前账号真实可用模型列表
+pub async fn fetch_grok_account_models(
+    client: &reqwest::Client,
+    access_token: &str,
+    base_url: &str,
+) -> Result<Vec<String>, String> {
+    maybe_refresh_grok_client_version(client).await;
+    let url = resolve_grok_proxy_url(base_url, "/models");
+
+    let req = apply_grok_cli_headers(
+        client.get(&url).header("accept", "application/json"),
+        access_token,
+        None,
+    );
+
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| format!("请求 Grok 可用模型失败: {}", e))?;
+
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let err_body = resp.text().await.unwrap_or_default();
+        return Err(format!("Grok 返回错误 ({}): {}", status, err_body));
+    }
+
+    let json: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("解析 Grok 模型列表失败: {}", e))?;
+
+    let arr = json["data"]
+        .as_array()
+        .or_else(|| json["models"].as_array())
+        .ok_or_else(|| "Grok 模型列表响应缺少 data 字段".to_string())?;
+
+    let mut seen = std::collections::HashSet::new();
+    let mut models = Vec::new();
+    let mut discovered_names: Vec<(String, String)> = Vec::new();
+
+    for item in arr {
+        let raw_id = item["id"]
+            .as_str()
+            .or_else(|| item["model"].as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let Some(id) = raw_id else {
+            continue;
+        };
+        if !is_supported_grok_gateway_model(id) {
+            continue;
+        }
+        if let Some(name) = item["display_name"]
+            .as_str()
+            .or_else(|| item["name"].as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != id)
+        {
+            discovered_names.push((id.to_string(), name.to_string()));
+        }
+        if seen.insert(id.to_string()) {
+            models.push(id.to_string());
+        }
+    }
+
+    if !discovered_names.is_empty() {
+        crate::model_catalog::register_dynamic_models(&discovered_names);
+    }
+
+    if models.is_empty() {
+        return Err("Grok 未返回任何可用模型".to_string());
+    }
+
+    Ok(models)
+}
+
+/// 规范化 Grok / The X Subscription 订阅套餐等级标识
+pub fn format_grok_plan_type(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let normalized = trimmed
+        .to_ascii_lowercase()
+        .replace(['-', '_', ' '], "");
+    match normalized.as_str() {
+        "free" | "freetier" => Some("Free".to_string()),
+        "plus" => Some("Plus".to_string()),
+        "premium" | "xpremium" => Some("Premium".to_string()),
+        "premiumplus" | "xpremiumplus" => Some("Premium+".to_string()),
+        "super" | "supergrok" => Some("Super".to_string()),
+        "superpro" | "supergrokpro" => Some("Super Pro".to_string()),
+        "superheavy" | "supergrokheavy" => Some("Heavy".to_string()),
+        "ultra" => Some("Ultra".to_string()),
+        "heavy" => Some("Heavy".to_string()),
+        "team" => Some("Team".to_string()),
+        "enterprise" => Some("Enterprise".to_string()),
+        "pro" => Some("Pro".to_string()),
+        _ => Some(trimmed.to_string()),
+    }
+}
+
+/// 解析 Grok Build `/v1/billing?format=credits` 响应
+pub fn parse_grok_billing_json(json: &serde_json::Value) -> (Vec<QuotaBucket>, Option<String>) {
+    let plan_type = json["subscriptionTier"]
+        .as_str()
+        .or_else(|| json["subscription_tier"].as_str())
+        .and_then(format_grok_plan_type);
+
+    let mut buckets = Vec::new();
+    let cfg = &json["config"];
+    if !cfg.is_object() {
+        return (buckets, plan_type);
+    }
+
+    let plan_prefix = plan_type.clone().unwrap_or_default();
+
+    let (period_label, reset_time) = if cfg["currentPeriod"].is_object() {
+        let ptype = cfg["currentPeriod"]["type"]
+            .as_str()
+            .unwrap_or("")
+            .to_ascii_uppercase();
+        let cycle = if ptype.contains("WEEKLY") {
+            "周周期配额"
+        } else if ptype.contains("MONTHLY") {
+            "月周期配额"
+        } else {
+            "订阅配额"
+        };
+        let end = cfg["currentPeriod"]["end"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        (cycle, end)
+    } else {
+        let end = cfg["billingPeriodEnd"]
+            .as_str()
+            .or_else(|| cfg["billing_period_end"].as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        ("月周期配额", end)
+    };
+
+    let build_label = |suffix: &str| -> String {
+        if plan_prefix.is_empty() {
+            suffix.to_string()
+        } else {
+            format!("{} {}", plan_prefix, suffix)
+        }
+    };
+
+    if let Some(used_pct) = cfg["creditUsagePercent"]
+        .as_f64()
+        .or_else(|| cfg["credit_usage_percent"].as_f64())
+    {
+        let remaining_fraction = ((100.0 - used_pct) / 100.0).clamp(0.0, 1.0);
+        buckets.push(QuotaBucket {
+            id: "grok_primary_credits".to_string(),
+            label: build_label(period_label),
+            remaining_fraction,
+            reset_time,
+            is_exhausted: remaining_fraction <= 0.005,
+        });
+    } else if let Some(limit_val) = cfg["monthlyLimit"]["val"]
+        .as_i64()
+        .or_else(|| cfg["monthly_limit"]["val"].as_i64())
+        .filter(|&v| v > 0)
+    {
+        let used_val = cfg["used"]["val"]
+            .as_i64()
+            .or_else(|| cfg["used"].as_i64())
+            .unwrap_or(0)
+            .max(0);
+        let remaining_fraction =
+            (((limit_val - used_val) as f64) / (limit_val as f64)).clamp(0.0, 1.0);
+        buckets.push(QuotaBucket {
+            id: "grok_monthly_limit".to_string(),
+            label: build_label(period_label),
+            remaining_fraction,
+            reset_time,
+            is_exhausted: remaining_fraction <= 0.005,
+        });
+    }
+
+    (buckets, plan_type)
+}
+
+/// 获取 Grok Build 订阅配额与套餐等级
+pub async fn fetch_grok_quota(
+    client: &reqwest::Client,
+    access_token: &str,
+    base_url: &str,
+) -> Result<(Vec<QuotaBucket>, Option<String>), String> {
+    maybe_refresh_grok_client_version(client).await;
+    let url = resolve_grok_proxy_url(base_url, "/billing?format=credits");
+
+    let resp = apply_grok_cli_headers(
+        client.get(&url).header("accept", "application/json"),
+        access_token,
+        None,
+    )
+    .send()
+    .await
+    .map_err(|e| format!("请求 Grok 配额接口失败: {}", e))?;
+
+    let status = resp.status();
+    if !status.is_success() {
+        let body = resp.text().await.unwrap_or_default();
+        return Err(format!("Grok 配额接口返回错误 ({}): {}", status, body));
+    }
+
+    let json: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("解析 Grok 配额响应失败: {}", e))?;
+
+    let (mut buckets, plan_type) = parse_grok_billing_json(&json);
+    if buckets.is_empty() {
+        let label = match plan_type.as_deref() {
+            Some(pt) => format!("Grok {} 订阅 (有效)", pt),
+            None => "Grok 订阅 (有效)".to_string(),
+        };
+        buckets.push(QuotaBucket {
+            id: "grok_subscription_status".to_string(),
+            label,
+            remaining_fraction: 1.0,
+            reset_time: None,
+            is_exhausted: false,
+        });
+    }
+
+    Ok((buckets, plan_type))
 }
 
 #[cfg(test)]
@@ -2857,5 +3849,239 @@ mod tests {
                 "gemini-4-neon-xhigh",
             ]
         );
+    }
+
+    #[test]
+    fn test_sort_antigravity_models_prioritizes_flagships_over_legacy_flash() {
+        let mut models = vec![
+            "gemini-2.5-flash".to_string(),
+            "gemini-2.5-flash-lite".to_string(),
+            "gemini-3.1-flash-lite".to_string(),
+            "gpt-oss-120b-medium".to_string(),
+            "nano-banana-2".to_string(),
+            "claude-sonnet-5-5-high".to_string(),
+            "claude-opus-5-5-high".to_string(),
+            "gemini-4-argon-high".to_string(),
+            "gemini-4-hydrogen-tiered-high".to_string(),
+        ];
+
+        sort_antigravity_models(&mut models);
+
+        assert_eq!(
+            models,
+            vec![
+                "claude-sonnet-5-5-high",
+                "claude-opus-5-5-high",
+                "gemini-4-argon-high",
+                "gemini-4-hydrogen-tiered-high",
+                "gemini-2.5-flash",
+                "gemini-3.1-flash-lite",
+                "gemini-2.5-flash-lite",
+                "gpt-oss-120b-medium",
+                "nano-banana-2",
+            ]
+        );
+    }
+
+    #[test]
+    fn test_plan_type_parsing_strict_no_defaults() {
+        assert_eq!(format_chatgpt_plan_type("pro").as_deref(), Some("Pro"));
+        assert_eq!(format_chatgpt_plan_type("pro_lite").as_deref(), Some("Pro Lite"));
+        assert_eq!(format_chatgpt_plan_type("go").as_deref(), Some("Go"));
+        assert_eq!(format_chatgpt_plan_type("free").as_deref(), Some("Free"));
+        assert_eq!(format_chatgpt_plan_type("unknown_internal_v2"), None);
+        assert_eq!(format_chatgpt_plan_type("   "), None);
+
+        // /accounts/check 优先取 default，其次唯一账号，多账号无 default 返回 None
+        let with_default = serde_json::json!({
+            "accounts": {
+                "ws_other": { "account": { "plan_type": "team" } },
+                "default": { "account": { "plan_type": "plus" } }
+            }
+        });
+        assert_eq!(
+            extract_chatgpt_accounts_check_plan_type(&with_default).as_deref(),
+            Some("Plus")
+        );
+
+        let single_ws = serde_json::json!({
+            "accounts": {
+                "ws_1": { "account": { "plan_type": "pro" } }
+            }
+        });
+        assert_eq!(
+            extract_chatgpt_accounts_check_plan_type(&single_ws).as_deref(),
+            Some("Pro")
+        );
+
+        let multi_no_default = serde_json::json!({
+            "accounts": {
+                "ws_1": { "account": { "plan_type": "pro" } },
+                "ws_2": { "account": { "plan_type": "free" } }
+            }
+        });
+        assert_eq!(extract_chatgpt_accounts_check_plan_type(&multi_no_default), None);
+
+        // Antigravity loadCodeAssist 解析：paidTier 优先于 currentTier，未知返回 None
+        let ag_pro_desync = serde_json::json!({
+            "currentTier": { "id": "free-tier", "name": "Free Tier" },
+            "paidTier": { "id": "g1-pro-tier", "name": "Google AI Pro" }
+        });
+        assert_eq!(parse_antigravity_plan_type(&ag_pro_desync).as_deref(), Some("Pro"));
+
+        let ag_ultra = serde_json::json!({
+            "paidTier": { "id": "g1-ultra-tier", "name": "Google AI Ultra" }
+        });
+        assert_eq!(parse_antigravity_plan_type(&ag_ultra).as_deref(), Some("Ultra"));
+
+        let ag_free = serde_json::json!({
+            "currentTier": { "id": "free-tier", "name": "Free" }
+        });
+        assert_eq!(parse_antigravity_plan_type(&ag_free).as_deref(), Some("Free"));
+
+        let ag_unknown = serde_json::json!({
+            "currentTier": { "id": "legacy-tier", "name": "Legacy" }
+        });
+        assert_eq!(parse_antigravity_plan_type(&ag_unknown), None);
+        assert_eq!(parse_antigravity_plan_type(&serde_json::json!({})), None);
+    }
+
+    #[test]
+    fn test_grok_auth_url_and_proxy_url_resolution() {
+        let pkce = generate_pkce();
+        let url = build_grok_auth_url(&pkce, "st-123", "http://127.0.0.1:45678/callback");
+        assert!(url.starts_with("https://auth.x.ai/oauth2/authorize?"));
+        assert!(url.contains(&format!("client_id={}", GROK_OAUTH_CLIENT_ID)));
+        assert!(url.contains("code_challenge_method=S256"));
+        assert!(url.contains("grok-cli%3Aaccess"));
+        assert!(url.contains("redirect_uri=http%3A%2F%2F127.0.0.1%3A45678%2Fcallback"));
+        assert!(url.contains("state=st-123"));
+
+        assert_eq!(
+            resolve_grok_proxy_url("", "/responses"),
+            "https://cli-chat-proxy.grok.com/v1/responses"
+        );
+        assert_eq!(
+            resolve_grok_proxy_url("https://cli-chat-proxy.grok.com/v1/", "/models"),
+            "https://cli-chat-proxy.grok.com/v1/models"
+        );
+        assert_eq!(
+            resolve_grok_proxy_url("http://127.0.0.1:9000", "/images/generations"),
+            "http://127.0.0.1:9000/v1/images/generations"
+        );
+    }
+
+    #[test]
+    fn test_parse_local_grok_auth_json_variants() {
+        let auth_store = serde_json::json!({
+            "xai::api_key": {
+                "key": "xai-secret-key",
+                "auth_mode": "api_key",
+                "create_time": "2026-10-01T00:00:00Z",
+                "user_id": ""
+            },
+            "https://auth.x.ai": {
+                "key": "grok-oauth-access-old",
+                "auth_mode": "oidc",
+                "refresh_token": "rt-old",
+                "expires_at": "2026-11-01T00:00:00Z",
+                "email": "old@example.com",
+                "user_id": "u1"
+            },
+            "https://auth.x.ai#latest": {
+                "key": "grok-oauth-access-new",
+                "auth_mode": "oidc",
+                "refresh_token": "rt-new",
+                "expires_at": "2026-12-10T00:00:00Z",
+                "email": "new@example.com",
+                "user_id": "u2"
+            }
+        });
+        let parsed = parse_local_grok_auth_json(&auth_store.to_string()).unwrap();
+        assert_eq!(parsed.access_token, "grok-oauth-access-new");
+        assert_eq!(parsed.refresh_token.as_deref(), Some("rt-new"));
+        assert_eq!(parsed.email.as_deref(), Some("new@example.com"));
+
+        // 仅存在 API Key 时给出清晰提示
+        let api_key_only = serde_json::json!({
+            "xai::api_key": {
+                "key": "xai-secret-key",
+                "auth_mode": "api_key",
+                "create_time": "2026-10-01T00:00:00Z",
+                "user_id": ""
+            }
+        });
+        let err = parse_local_grok_auth_json(&api_key_only.to_string())
+            .err()
+            .unwrap();
+        assert!(err.contains("grok login"));
+
+        // 扁平 OAuth JSON 兼容
+        let flat = serde_json::json!({
+            "access_token": "flat-tok",
+            "refresh_token": "flat-rt",
+            "expires_in": 3600,
+            "email": "flat@example.com"
+        });
+        let flat_parsed = parse_local_grok_auth_json(&flat.to_string()).unwrap();
+        assert_eq!(flat_parsed.access_token, "flat-tok");
+        assert_eq!(flat_parsed.refresh_token.as_deref(), Some("flat-rt"));
+        assert_eq!(flat_parsed.expires_in, 3600);
+        assert_eq!(flat_parsed.email.as_deref(), Some("flat@example.com"));
+    }
+
+    #[test]
+    fn test_grok_plan_type_and_billing_parsing() {
+        assert_eq!(format_grok_plan_type("free").as_deref(), Some("Free"));
+        assert_eq!(format_grok_plan_type("plus").as_deref(), Some("Plus"));
+        assert_eq!(format_grok_plan_type("premium").as_deref(), Some("Premium"));
+        assert_eq!(format_grok_plan_type("SuperGrok").as_deref(), Some("Super"));
+        assert_eq!(format_grok_plan_type("SuperGrokPro").as_deref(), Some("Super Pro"));
+        assert_eq!(format_grok_plan_type("ultra").as_deref(), Some("Ultra"));
+        assert_eq!(format_grok_plan_type("team").as_deref(), Some("Team"));
+        assert_eq!(format_grok_plan_type("enterprise").as_deref(), Some("Enterprise"));
+
+        // 新版统一 weekly credits 响应
+        let credits_json = serde_json::json!({
+            "subscriptionTier": "SuperGrok",
+            "config": {
+                "creditUsagePercent": 42.5,
+                "currentPeriod": {
+                    "type": "USAGE_PERIOD_TYPE_WEEKLY",
+                    "start": "2026-11-24T00:00:00Z",
+                    "end": "2026-12-01T00:00:00Z"
+                }
+            }
+        });
+        let (buckets, plan) = parse_grok_billing_json(&credits_json);
+        assert_eq!(plan.as_deref(), Some("Super"));
+        assert_eq!(buckets.len(), 1);
+        assert_eq!(buckets[0].id, "grok_primary_credits");
+        assert_eq!(buckets[0].label, "Super 周周期配额");
+        assert!((buckets[0].remaining_fraction - 0.575).abs() < 1e-4);
+        assert!(!buckets[0].is_exhausted);
+        assert_eq!(buckets[0].reset_time.as_deref(), Some("2026-12-01T00:00:00Z"));
+
+        // 耗尽判定 + 旧版 monthlyLimit 回退
+        let legacy_exhausted = serde_json::json!({
+            "subscriptionTier": "Plus",
+            "config": {
+                "monthlyLimit": {"val": 1000},
+                "used": {"val": 1000},
+                "billingPeriodEnd": "2026-12-31T00:00:00Z"
+            }
+        });
+        let (legacy_buckets, legacy_plan) = parse_grok_billing_json(&legacy_exhausted);
+        assert_eq!(legacy_plan.as_deref(), Some("Plus"));
+        assert_eq!(legacy_buckets.len(), 1);
+        assert!(legacy_buckets[0].is_exhausted);
+        assert_eq!(legacy_buckets[0].remaining_fraction, 0.0);
+
+        // 模型过滤：保留 chat/composer/image，过滤 video/voice/stt/embed
+        assert!(is_supported_grok_gateway_model("grok-4.7"));
+        assert!(is_supported_grok_gateway_model("grok-composer-2.5-fast"));
+        assert!(is_supported_grok_gateway_model("grok-imagine-image-2.0"));
+        assert!(!is_supported_grok_gateway_model("grok-imagine-video-1.5"));
+        assert!(!is_supported_grok_gateway_model("grok-voice-latest"));
     }
 }

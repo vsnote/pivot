@@ -474,6 +474,26 @@ fn is_openai_reasoning_effort_supported(model: &str) -> bool {
         && !name.contains("preview")
 }
 
+/// 判断目标模型是否为支持 reasoning_effort 参数的 Grok 推理模型
+fn is_grok_reasoning_effort_supported(model: &str) -> bool {
+    let lower = model.trim().to_ascii_lowercase();
+    let name = lower.split('/').last().unwrap_or(&lower);
+    if !name.starts_with("grok-")
+        || name.starts_with("grok-composer")
+        || name.starts_with("grok-build")
+        || name.contains("non-reasoning")
+        || name == "grok-4.20-0309-reasoning"
+    {
+        return false;
+    }
+    name.starts_with("grok-4.7")
+        || name.starts_with("grok-4.6")
+        || name.starts_with("grok-4.5")
+        || name.starts_with("grok-4.3")
+        || name.starts_with("grok-4.20-multi-agent")
+        || name.starts_with("grok-3-mini")
+}
+
 /// Normalize OpenAIChatRequest before sending to upstream OpenAI-compatible endpoints.
 /// 1. Roles: translates "developer" -> "system", "model" -> "assistant", "human" -> "user"
 ///    (e.g. DeepSeek, Ollama, Groq, Mistral, Moonshot reject "developer" with 422).
@@ -617,24 +637,37 @@ fn normalize_openai_req_for_upstream(req: &mut OpenAIChatRequest) {
     }
 
     if let Some(ref mut effort) = req.reasoning_effort {
+        let openai_supported = is_openai_reasoning_effort_supported(&req.model);
+        let grok_supported = is_grok_reasoning_effort_supported(&req.model);
+        let lower = req.model.trim().to_ascii_lowercase();
+        let name = lower.split('/').last().unwrap_or(&lower);
+        let allow_none = grok_supported && name.starts_with("grok-4.3");
+
         if effort.is_empty()
-            || effort.eq_ignore_ascii_case("none")
-            || !is_openai_reasoning_effort_supported(&req.model)
+            || (!allow_none && effort.eq_ignore_ascii_case("none"))
+            || (!openai_supported && !grok_supported)
         {
             req.reasoning_effort = None;
-        } else {
-            let lower = req.model.to_lowercase();
-            let name = lower.split('/').last().unwrap_or(&lower);
-            if effort.eq_ignore_ascii_case("ultra") {
-                *effort = if name.starts_with("gpt-5") || name.starts_with("gpt-6") {
-                    "max".to_string()
+        } else if grok_supported {
+            let supports_xhigh = name.starts_with("grok-4.7") || name.starts_with("grok-4.6");
+            if effort.eq_ignore_ascii_case("ultra") || effort.eq_ignore_ascii_case("max") {
+                *effort = if supports_xhigh {
+                    "xhigh".to_string()
                 } else {
                     "high".to_string()
                 };
-            } else if effort.eq_ignore_ascii_case("xhigh") || effort.eq_ignore_ascii_case("max") {
-                if !name.starts_with("gpt-5") && !name.starts_with("gpt-6") {
-                    *effort = "high".to_string();
-                }
+            } else if effort.eq_ignore_ascii_case("xhigh") && !supports_xhigh {
+                *effort = "high".to_string();
+            }
+        } else if effort.eq_ignore_ascii_case("ultra") {
+            *effort = if name.starts_with("gpt-5") || name.starts_with("gpt-6") {
+                "max".to_string()
+            } else {
+                "high".to_string()
+            };
+        } else if effort.eq_ignore_ascii_case("xhigh") || effort.eq_ignore_ascii_case("max") {
+            if !name.starts_with("gpt-5") && !name.starts_with("gpt-6") {
+                *effort = "high".to_string();
             }
         }
     }
@@ -854,7 +887,7 @@ fn extract_session_id(headers: &HeaderMap) -> Option<String> {
 }
 
 fn is_opencode_provider(provider: &Provider) -> bool {
-    provider.preset_id.as_deref() == Some("opencode")
+    matches!(provider.preset_id.as_deref(), Some("opencode" | "opencode_zen"))
         || provider.base_url.contains("opencode.ai")
         || provider.name.to_lowercase().contains("opencode")
 }
@@ -2190,22 +2223,40 @@ async fn dispatch_anthropic_request(
                 })
             }
         }
-        "chatgpt" => {
+        "chatgpt" | "grok" => {
+            let is_grok = cand.provider.protocol == "grok";
             let mut openai_req =
                 anthropic_to_openai::convert_anthropic_req_to_openai(req, &cand.target_model);
             normalize_openai_req_for_upstream(&mut openai_req);
-            let dispatch_res = dispatch_chatgpt_request(
-                state,
-                &openai_req,
-                cand,
-                req_id,
-                is_stream,
-                false,
-                sub_attempts,
-            )
-            .await?;
+            let dispatch_res = if is_grok {
+                dispatch_grok_request(
+                    state,
+                    &openai_req,
+                    cand,
+                    req_id,
+                    is_stream,
+                    false,
+                    sub_attempts,
+                )
+                .await?
+            } else {
+                dispatch_chatgpt_request(
+                    state,
+                    &openai_req,
+                    cand,
+                    req_id,
+                    is_stream,
+                    false,
+                    sub_attempts,
+                )
+                .await?
+            };
             if is_stream {
-                let stream_id = format!("chatgpt_sub_{}", req_id.replace('-', ""));
+                let stream_id = format!(
+                    "{}{}",
+                    if is_grok { "grok_sub_" } else { "chatgpt_sub_" },
+                    req_id.replace('-', "")
+                );
                 let req_id_str = req_id.to_string();
                 let byte_stream = dispatch_res.response.into_body().into_data_stream();
                 let model_str = req.model.clone();
@@ -3018,47 +3069,33 @@ async fn handle_responses(
         .into_response()
 }
 
-async fn dispatch_chatgpt_request(
+#[allow(clippy::too_many_arguments)]
+async fn send_subscription_pool_post<F, Fut>(
     state: &GatewayState,
-    req: &OpenAIChatRequest,
     cand: &RouteCandidate,
-    req_id: &str,
-    is_stream: bool,
-    finalize_log: bool,
+    timeout: Duration,
+    enforce_supported_models: bool,
+    is_image_endpoint: bool,
     sub_attempts: &mut Vec<LogAttempt>,
-) -> Result<DispatchResult, (StatusCode, String)> {
+    mut send_with_token: F,
+) -> Result<reqwest::Response, (StatusCode, String)>
+where
+    F: FnMut(&str) -> Fut,
+    Fut: std::future::Future<Output = Result<reqwest::Response, reqwest::Error>>,
+{
     let client = &state.http_client;
-    let estimated_prompt = estimate_openai_req_prompt_tokens(req);
-    let timeout = resolve_dispatch_timeout(cand, estimated_prompt);
-    let upstream_url = "https://chatgpt.com/backend-api/codex/responses";
-
-    let mut responses_body = responses::convert_chat_req_to_responses(req, &cand.target_model);
-    responses_body["store"] = json!(false);
-    responses_body["stream"] = json!(true);
-
     const MAX_ACCOUNT_ATTEMPTS: usize = 4;
     let mut excluded_accounts: Vec<String> = Vec::new();
     let mut last_upstream_err: Option<(StatusCode, String)> = None;
-    let mut res_opt = None;
-
-    let send_with_token = |token: &str| {
-        client
-            .post(upstream_url)
-            .timeout(timeout)
-            .header("authorization", format!("Bearer {}", token))
-            .header("user-agent", crate::oauth::codex_user_agent())
-            .header("content-type", "application/json")
-            .json(&responses_body)
-            .send()
-    };
 
     for attempt_idx in 0..MAX_ACCOUNT_ATTEMPTS {
-        let account = match crate::oauth::acquire_subscription_account_for_model(
+        let account = match crate::oauth::acquire_subscription_account_with_options(
             &state.db,
             client,
             &cand.provider.id,
             Some(&cand.target_model),
             &excluded_accounts,
+            enforce_supported_models,
         )
         .await
         {
@@ -3089,10 +3126,6 @@ async fn dispatch_chatgpt_request(
                 if !is_req_timeout && attempt_idx + 1 < MAX_ACCOUNT_ATTEMPTS {
                     crate::oauth::mark_account_cooldown(&state.db, &account.id, 30);
                     excluded_accounts.push(account.id.clone());
-                    tracing::warn!(
-                        "ChatGPT subscription connection error ({}), trying next account in pool...",
-                        err_msg
-                    );
                     last_upstream_err = Some((err_status, err_msg));
                     continue;
                 }
@@ -3100,7 +3133,6 @@ async fn dispatch_chatgpt_request(
             }
         };
 
-        // 上游返回 401 时使用单飞锁刷新 Token 并立即重试当前账号一次
         if res.status() == reqwest::StatusCode::UNAUTHORIZED {
             match crate::oauth::ensure_or_refresh_account_token(
                 &state.db,
@@ -3119,11 +3151,6 @@ async fn dispatch_chatgpt_request(
                     }
                     Err(retry_err) => {
                         let (_, err_msg) = map_upstream_request_error(&retry_err, timeout);
-                        tracing::warn!(
-                            "Upstream ChatGPT retry after 401 refresh hit network error for {}: {}",
-                            account.id,
-                            err_msg
-                        );
                         let retry_msg = format!("Upstream retry network error: {}", err_msg);
                         sub_attempts.push(attempt_with_account(
                             cand,
@@ -3139,11 +3166,6 @@ async fn dispatch_chatgpt_request(
                     }
                 },
                 Err(refresh_err) => {
-                    tracing::warn!(
-                        "Upstream ChatGPT returned 401 and refresh failed for {}: {}",
-                        account.id,
-                        refresh_err
-                    );
                     sub_attempts.push(attempt_with_account(
                         cand,
                         StatusCode::UNAUTHORIZED,
@@ -3170,8 +3192,7 @@ async fn dispatch_chatgpt_request(
                 acc_started.elapsed().as_millis() as i64,
                 Some(acc_label),
             ));
-            res_opt = Some(res);
-            break;
+            return Ok(res);
         }
 
         let status = StatusCode::from_u16(res.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
@@ -3193,18 +3214,21 @@ async fn dispatch_chatgpt_request(
         }
 
         if crate::oauth::is_model_unsupported_for_account(status, &text) {
-            tracing::warn!(
-                "ChatGPT account {} does not support model '{}', pruning and failing over...",
-                account.id,
-                cand.target_model
-            );
-            crate::oauth::handle_account_model_unsupported(
-                &state.db,
-                client,
-                &account,
-                &cand.target_model,
-                &cand.provider.base_url,
-            );
+            if is_image_endpoint {
+                crate::oauth::mark_account_model_soft_backoff(
+                    &account.id,
+                    &cand.target_model,
+                    300,
+                );
+            } else {
+                crate::oauth::handle_account_model_unsupported(
+                    &state.db,
+                    client,
+                    &account,
+                    &cand.target_model,
+                    &cand.provider.base_url,
+                );
+            }
             excluded_accounts.push(account.id.clone());
             last_upstream_err = Some((status, text));
             continue;
@@ -3212,7 +3236,11 @@ async fn dispatch_chatgpt_request(
 
         if status == StatusCode::TOO_MANY_REQUESTS {
             let lower = text.to_lowercase();
-            if lower.contains("usage_limit_reached") || lower.contains("quota_exceeded") {
+            if lower.contains("usage_limit_reached")
+                || lower.contains("quota_exceeded")
+                || lower.contains("credit")
+                || lower.contains("insufficient")
+            {
                 crate::oauth::mark_account_cooldown(&state.db, &account.id, 300);
             } else {
                 let backoff = crate::oauth::parse_upstream_retry_backoff_secs(&text, 15, 30);
@@ -3241,25 +3269,40 @@ async fn dispatch_chatgpt_request(
             }
         }
 
+        if status == StatusCode::UPGRADE_REQUIRED {
+            return Err((
+                status,
+                format!(
+                    "Grok CLI proxy rejected client version (HTTP 426): {}",
+                    text
+                ),
+            ));
+        }
+
         return Err((status, text));
     }
 
-    let res = match res_opt {
-        Some(r) => r,
-        None => {
-            return Err(last_upstream_err.unwrap_or_else(|| {
-                (
-                    StatusCode::BAD_GATEWAY,
-                    "No response from ChatGPT upstream".to_string(),
-                )
-            }))
-        }
-    };
+    Err(last_upstream_err.unwrap_or_else(|| {
+        (
+            StatusCode::BAD_GATEWAY,
+            "No response from subscription upstream".to_string(),
+        )
+    }))
+}
 
+async fn build_responses_dispatch_result(
+    state: &GatewayState,
+    res: reqwest::Response,
+    target_model: &str,
+    req_id: &str,
+    estimated_prompt: u32,
+    is_stream: bool,
+    finalize_log: bool,
+) -> Result<DispatchResult, (StatusCode, String)> {
     if is_stream {
         let req_id_str = req_id.to_string();
         let byte_stream = res.bytes_stream();
-        let model_str = cand.target_model.clone();
+        let model_str = target_model.to_string();
         let db_clone = state.db.clone();
         let log_sender_clone = state.log_sender.clone();
         let stats_clone = state.stats.clone();
@@ -3359,7 +3402,7 @@ async fn dispatch_chatgpt_request(
     } else {
         let byte_stream = res.bytes_stream();
         let req_id_str = req_id.to_string();
-        let model_str = cand.target_model.clone();
+        let model_str = target_model.to_string();
 
         let mut parser = responses::ResponsesToChatSseParser::new(&req_id_str, &model_str);
         let mut sse_buf = SseLineBuffer::new();
@@ -3495,6 +3538,165 @@ async fn dispatch_chatgpt_request(
             completion_tokens,
         })
     }
+}
+
+fn normalize_grok_responses_body(body: &mut Value, target_model: &str) {
+    body["store"] = json!(false);
+    body["stream"] = json!(true);
+    if let Some(obj) = body.as_object_mut() {
+        obj.remove("reasoning_effort");
+        obj.remove("stop");
+        obj.remove("previous_response_id");
+        obj.remove("prompt_cache_retention");
+        obj.remove("safety_identifier");
+        obj.remove("stream_options");
+
+        let lower = target_model.trim().to_ascii_lowercase();
+        let name = lower.split('/').last().unwrap_or(&lower);
+        let no_reasoning = name.starts_with("grok-composer")
+            || name.starts_with("grok-build")
+            || name.contains("non-reasoning")
+            || name == "grok-4.20-0309-reasoning";
+
+        if no_reasoning {
+            obj.remove("reasoning");
+        } else if let Some(effort) = obj
+            .get("reasoning")
+            .and_then(|r| r.get("effort"))
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+        {
+            let supports_xhigh = name.starts_with("grok-4.7") || name.starts_with("grok-4.6");
+            if effort == "none" && !name.starts_with("grok-4.3") {
+                obj.remove("reasoning");
+            } else if effort == "max" || effort == "ultra" {
+                let mapped = if supports_xhigh { "xhigh" } else { "high" };
+                obj.insert("reasoning".to_string(), json!({ "effort": mapped }));
+            } else if effort == "xhigh" && !supports_xhigh {
+                obj.insert("reasoning".to_string(), json!({ "effort": "high" }));
+            }
+        }
+    }
+}
+
+async fn dispatch_grok_request(
+    state: &GatewayState,
+    req: &OpenAIChatRequest,
+    cand: &RouteCandidate,
+    req_id: &str,
+    is_stream: bool,
+    finalize_log: bool,
+    sub_attempts: &mut Vec<LogAttempt>,
+) -> Result<DispatchResult, (StatusCode, String)> {
+    let client = &state.http_client;
+    crate::oauth::maybe_refresh_grok_client_version(client).await;
+
+    let estimated_prompt = estimate_openai_req_prompt_tokens(req);
+    let timeout = resolve_dispatch_timeout(cand, estimated_prompt);
+    let upstream_url = crate::oauth::resolve_grok_proxy_url(&cand.provider.base_url, "/responses");
+
+    let mut responses_body = responses::convert_chat_req_to_responses(req, &cand.target_model);
+    normalize_grok_responses_body(&mut responses_body, &cand.target_model);
+
+    let session_seed = req
+        .messages
+        .first()
+        .and_then(|m| m.content.as_ref())
+        .map(|c| c.to_string())
+        .unwrap_or_else(|| req_id.to_string());
+    let conv_id = {
+        use sha2::{Digest, Sha256};
+        let hash = Sha256::digest(session_seed.as_bytes());
+        let mut bytes = [0u8; 16];
+        bytes.copy_from_slice(&hash[..16]);
+        bytes[6] = (bytes[6] & 0x0f) | 0x40;
+        bytes[8] = (bytes[8] & 0x3f) | 0x80;
+        uuid::Uuid::from_bytes(bytes).to_string()
+    };
+
+    let res = send_subscription_pool_post(
+        state,
+        cand,
+        timeout,
+        true,
+        false,
+        sub_attempts,
+        |token| {
+            crate::oauth::apply_grok_cli_headers(
+                client
+                    .post(&upstream_url)
+                    .timeout(timeout)
+                    .header("accept", "text/event-stream")
+                    .header("content-type", "application/json"),
+                token,
+                Some(&conv_id),
+            )
+            .json(&responses_body)
+            .send()
+        },
+    )
+    .await?;
+
+    build_responses_dispatch_result(
+        state,
+        res,
+        &cand.target_model,
+        req_id,
+        estimated_prompt,
+        is_stream,
+        finalize_log,
+    )
+    .await
+}
+
+async fn dispatch_chatgpt_request(
+    state: &GatewayState,
+    req: &OpenAIChatRequest,
+    cand: &RouteCandidate,
+    req_id: &str,
+    is_stream: bool,
+    finalize_log: bool,
+    sub_attempts: &mut Vec<LogAttempt>,
+) -> Result<DispatchResult, (StatusCode, String)> {
+    let client = &state.http_client;
+    let estimated_prompt = estimate_openai_req_prompt_tokens(req);
+    let timeout = resolve_dispatch_timeout(cand, estimated_prompt);
+    let upstream_url = "https://chatgpt.com/backend-api/codex/responses";
+
+    let mut responses_body = responses::convert_chat_req_to_responses(req, &cand.target_model);
+    responses_body["store"] = json!(false);
+    responses_body["stream"] = json!(true);
+
+    let res = send_subscription_pool_post(
+        state,
+        cand,
+        timeout,
+        true,
+        false,
+        sub_attempts,
+        |token| {
+            client
+                .post(upstream_url)
+                .timeout(timeout)
+                .header("authorization", format!("Bearer {}", token))
+                .header("user-agent", crate::oauth::codex_user_agent())
+                .header("content-type", "application/json")
+                .json(&responses_body)
+                .send()
+        },
+    )
+    .await?;
+
+    build_responses_dispatch_result(
+        state,
+        res,
+        &cand.target_model,
+        req_id,
+        estimated_prompt,
+        is_stream,
+        finalize_log,
+    )
+    .await
 }
 
 #[derive(Debug, Clone)]
@@ -3894,6 +4096,239 @@ fn build_json_passthru_response(
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
+fn normalize_grok_image_ref_item(item: Value) -> Option<Value> {
+    match item {
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(json!({ "url": trimmed }))
+            }
+        }
+        Value::Object(mut obj) => {
+            if let Some(url) = obj.get("url").and_then(Value::as_str) {
+                let trimmed = url.trim();
+                if !trimmed.is_empty() {
+                    return Some(json!({ "url": trimmed }));
+                }
+            }
+            if let Some(iu) = obj.remove("image_url") {
+                match iu {
+                    Value::String(s) => {
+                        let trimmed = s.trim();
+                        if !trimmed.is_empty() {
+                            return Some(json!({ "url": trimmed }));
+                        }
+                    }
+                    Value::Object(iu_obj) => {
+                        if let Some(url) = iu_obj.get("url").and_then(Value::as_str) {
+                            let trimmed = url.trim();
+                            if !trimmed.is_empty() {
+                                return Some(json!({ "url": trimmed }));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if obj.is_empty() {
+                None
+            } else {
+                Some(Value::Object(obj))
+            }
+        }
+        _ => None,
+    }
+}
+
+fn normalize_grok_image_refs(body: &mut Value) {
+    let Some(obj) = body.as_object_mut() else {
+        return;
+    };
+    if let Some(img) = obj.remove("image") {
+        if let Some(norm) = normalize_grok_image_ref_item(img) {
+            obj.insert("image".to_string(), norm);
+        }
+    }
+    for key in ["images", "reference_images"] {
+        if let Some(val) = obj.remove(key) {
+            let arr: Vec<Value> = match val {
+                Value::Array(items) => items
+                    .into_iter()
+                    .filter_map(normalize_grok_image_ref_item)
+                    .collect(),
+                other => normalize_grok_image_ref_item(other).into_iter().collect(),
+            };
+            if !arr.is_empty() {
+                obj.insert(key.to_string(), Value::Array(arr));
+            }
+        }
+    }
+}
+
+fn normalize_grok_edits_json(body: &Value, target_model: &str) -> Value {
+    let mut out = body.clone();
+    if let Some(obj) = out.as_object_mut() {
+        obj.insert("model".to_string(), json!(target_model));
+        if let Some(Value::String(s)) = obj.get("image") {
+            let trimmed = s.trim().to_string();
+            if !trimmed.is_empty() {
+                obj.insert("image".to_string(), json!({ "url": trimmed }));
+            }
+        } else if !obj.contains_key("image") {
+            if let Some(Value::Array(arr)) = obj.get("images").cloned() {
+                if arr.len() == 1 {
+                    if let Some(first) = normalize_grok_image_ref_item(arr[0].clone()) {
+                        obj.remove("images");
+                        obj.insert("image".to_string(), first);
+                    }
+                }
+            }
+        }
+    }
+    normalize_grok_image_refs(&mut out);
+    out
+}
+
+fn multipart_to_grok_edits_json(
+    parts: &[MultipartPart],
+    target_model: &str,
+) -> Result<Value, String> {
+    let mut obj = serde_json::Map::new();
+    let mut images_arr = Vec::new();
+    let mut prompt = String::new();
+
+    for part in parts {
+        let is_image_field = part.name == "image"
+            || part.name == "image[]"
+            || part.name == "images"
+            || (part.filename.is_some() && part.name != "mask");
+
+        if is_image_field {
+            if part.filename.is_none() {
+                if let Ok(text) = std::str::from_utf8(&part.data) {
+                    let trimmed = text.trim();
+                    if trimmed.starts_with("http://")
+                        || trimmed.starts_with("https://")
+                        || trimmed.starts_with("data:")
+                    {
+                        images_arr.push(json!({ "url": trimmed }));
+                        continue;
+                    }
+                }
+            }
+            if !part.data.is_empty() {
+                let mime = infer_image_mime_type(part);
+                let b64 = base64::Engine::encode(
+                    &base64::engine::general_purpose::STANDARD,
+                    &part.data,
+                );
+                images_arr.push(json!({
+                    "url": format!("data:{};base64,{}", mime, b64)
+                }));
+            }
+            continue;
+        }
+
+        if part.name == "model" || (part.name == "mask" && part.filename.is_some()) {
+            continue;
+        }
+
+        if let Ok(text) = std::str::from_utf8(&part.data) {
+            let trimmed = text.trim();
+            if part.name == "prompt" {
+                prompt = trimmed.to_string();
+                if !trimmed.is_empty() {
+                    obj.insert("prompt".to_string(), json!(trimmed));
+                }
+            } else if !trimmed.is_empty() {
+                if part.name == "n" || part.name == "output_compression" {
+                    if let Ok(num) = trimmed.parse::<u64>() {
+                        obj.insert(part.name.clone(), json!(num));
+                    } else {
+                        obj.insert(part.name.clone(), json!(trimmed));
+                    }
+                } else {
+                    obj.insert(part.name.clone(), json!(trimmed));
+                }
+            }
+        }
+    }
+
+    if prompt.is_empty() {
+        return Err("Missing required parameter: 'prompt'".to_string());
+    }
+
+    obj.insert("model".to_string(), json!(target_model));
+    if images_arr.len() == 1 {
+        obj.insert("image".to_string(), images_arr.remove(0));
+    } else if !images_arr.is_empty() {
+        obj.insert("images".to_string(), Value::Array(images_arr));
+    }
+    Ok(Value::Object(obj))
+}
+
+async fn dispatch_grok_image_json(
+    state: &GatewayState,
+    cand: &RouteCandidate,
+    endpoint_suffix: &str,
+    payload: &Value,
+    estimated_prompt: u32,
+    sub_attempts: &mut Vec<LogAttempt>,
+) -> Result<DispatchResult, (StatusCode, String)> {
+    let client = &state.http_client;
+    crate::oauth::maybe_refresh_grok_client_version(client).await;
+
+    let timeout = resolve_dispatch_timeout(cand, estimated_prompt);
+    let upstream_url =
+        crate::oauth::resolve_grok_proxy_url(&cand.provider.base_url, endpoint_suffix);
+
+    let res = send_subscription_pool_post(
+        state,
+        cand,
+        timeout,
+        false,
+        true,
+        sub_attempts,
+        |token| {
+            crate::oauth::apply_grok_cli_headers(
+                client
+                    .post(&upstream_url)
+                    .timeout(timeout)
+                    .header("accept", "application/json")
+                    .header("content-type", "application/json"),
+                token,
+                None,
+            )
+            .json(payload)
+            .send()
+        },
+    )
+    .await?;
+
+    let status = StatusCode::from_u16(res.status().as_u16()).unwrap_or(StatusCode::OK);
+    let content_type = res
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("application/json")
+        .to_string();
+    let bytes = res.bytes().await.map_err(|e| {
+        (
+            StatusCode::BAD_GATEWAY,
+            format!("Failed to read Grok image response: {}", e),
+        )
+    })?;
+    let (prompt_tokens, completion_tokens) = extract_image_usage_tokens(&bytes, estimated_prompt);
+
+    Ok(DispatchResult {
+        response: build_json_passthru_response(status, &content_type, bytes),
+        prompt_tokens,
+        completion_tokens,
+    })
+}
+
 async fn dispatch_chatgpt_image_json(
     state: &GatewayState,
     cand: &RouteCandidate,
@@ -4168,6 +4603,40 @@ async fn dispatch_image_candidate(
                 cand,
                 endpoint_suffix,
                 &chatgpt_body,
+                estimated_prompt,
+                sub_attempts,
+            )
+            .await
+        }
+        "grok" => {
+            let grok_body = match (endpoint_suffix, payload) {
+                ("/images/generations", ImageRequestPayload::Json(val)) => {
+                    let mut body = val.clone();
+                    if let Some(obj) = body.as_object_mut() {
+                        obj.insert("model".to_string(), json!(cand.target_model));
+                    }
+                    normalize_grok_image_refs(&mut body);
+                    body
+                }
+                ("/images/edits", ImageRequestPayload::Json(val)) => {
+                    normalize_grok_edits_json(val, &cand.target_model)
+                }
+                ("/images/edits", ImageRequestPayload::Multipart { parts, .. }) => {
+                    multipart_to_grok_edits_json(parts, &cand.target_model)
+                        .map_err(|msg| (StatusCode::BAD_REQUEST, msg))?
+                }
+                _ => {
+                    return Err((
+                        StatusCode::BAD_REQUEST,
+                        "Unsupported payload format for Grok image endpoint".to_string(),
+                    ));
+                }
+            };
+            dispatch_grok_image_json(
+                state,
+                cand,
+                endpoint_suffix,
+                &grok_body,
                 estimated_prompt,
                 sub_attempts,
             )
@@ -4633,6 +5102,18 @@ async fn dispatch_openai_request(
     match cand.provider.protocol.as_str() {
         "chatgpt" => {
             dispatch_chatgpt_request(
+                state,
+                &req_body,
+                cand,
+                req_id,
+                is_stream,
+                true,
+                sub_attempts,
+            )
+            .await
+        }
+        "grok" => {
+            dispatch_grok_request(
                 state,
                 &req_body,
                 cand,
@@ -5639,7 +6120,7 @@ async fn dispatch_gemini_request(
                 })
             }
         }
-        "openai" | "chatgpt" | "openrouter" | "ollama" | "anthropic" => {
+        "openai" | "chatgpt" | "grok" | "openrouter" | "ollama" | "anthropic" => {
             if is_count_tokens {
                 return Ok(DispatchResult {
                     response: Json(json!({
@@ -6044,6 +6525,54 @@ mod tests {
         assert_eq!(o4_req.max_completion_tokens, Some(1024));
         assert_eq!(o4_req.max_tokens, None);
         assert_eq!(o4_req.reasoning_effort.as_deref(), Some("medium"));
+
+        // 7. Grok 推理模型保留 reasoning_effort（且不把 max_tokens 改为 max_completion_tokens）
+        let mut grok47_req = OpenAIChatRequest {
+            model: "grok-4.7".to_string(),
+            messages: vec![],
+            temperature: None,
+            max_tokens: Some(1024),
+            max_completion_tokens: None,
+            reasoning_effort: Some("ultra".to_string()),
+            tools: None,
+            tool_choice: None,
+            stream: None,
+            stream_options: None,
+        };
+        normalize_openai_req_for_upstream(&mut grok47_req);
+        assert_eq!(grok47_req.reasoning_effort.as_deref(), Some("xhigh"));
+        assert_eq!(grok47_req.max_tokens, Some(1024));
+        assert_eq!(grok47_req.max_completion_tokens, None);
+
+        let mut grok43_req = OpenAIChatRequest {
+            model: "grok-4.3".to_string(),
+            messages: vec![],
+            temperature: None,
+            max_tokens: None,
+            max_completion_tokens: None,
+            reasoning_effort: Some("none".to_string()),
+            tools: None,
+            tool_choice: None,
+            stream: None,
+            stream_options: None,
+        };
+        normalize_openai_req_for_upstream(&mut grok43_req);
+        assert_eq!(grok43_req.reasoning_effort.as_deref(), Some("none"));
+
+        let mut grok_composer_req = OpenAIChatRequest {
+            model: "grok-composer-2.5-fast".to_string(),
+            messages: vec![],
+            temperature: None,
+            max_tokens: None,
+            max_completion_tokens: None,
+            reasoning_effort: Some("high".to_string()),
+            tools: None,
+            tool_choice: None,
+            stream: None,
+            stream_options: None,
+        };
+        normalize_openai_req_for_upstream(&mut grok_composer_req);
+        assert_eq!(grok_composer_req.reasoning_effort, None);
     }
 
     #[test]
@@ -6174,6 +6703,9 @@ mod tests {
         assert!(!is_opencode_provider(&p));
 
         p.preset_id = Some("opencode".to_string());
+        assert!(is_opencode_provider(&p));
+
+        p.preset_id = Some("opencode_zen".to_string());
         assert!(is_opencode_provider(&p));
 
         p.preset_id = None;
@@ -6694,7 +7226,7 @@ mod tests {
         })
         .unwrap();
 
-        let (gw_base, gw_handle) = spawn_test_gateway(db).await;
+        let (gw_base, gw_handle) = spawn_test_gateway(db.clone()).await;
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
 
         let fake_png = b"\x89PNG\r\n\x1a\nfake-png-bytes";
@@ -6824,7 +7356,7 @@ mod tests {
         })
         .unwrap();
 
-        let (gw_base, gw_handle) = spawn_test_gateway(db).await;
+        let (gw_base, gw_handle) = spawn_test_gateway(db.clone()).await;
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let resp = client
             .post(format!("{}/chat/completions", gw_base))
@@ -6899,7 +7431,7 @@ mod tests {
         })
         .unwrap();
 
-        let (gw_base, gw_handle) = spawn_test_gateway(db).await;
+        let (gw_base, gw_handle) = spawn_test_gateway(db.clone()).await;
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let resp = client
             .post(format!("{}/v1/messages", gw_base))
@@ -7216,6 +7748,282 @@ mod tests {
 
         crate::oauth::clear_all_account_memory_cooldowns(&pro_id);
         crate::oauth::clear_all_account_memory_cooldowns(&ultra_id);
+        gw_handle.abort();
+        up_handle.abort();
+        let _ = std::fs::remove_dir_all(tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn grok_subscription_chat_and_images_dispatch_with_cli_headers_and_failover() {
+        let seen_chat_reqs = Arc::new(tokio::sync::Mutex::new(Vec::<(
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Value,
+        )>::new()));
+        let seen_img_gens = Arc::new(tokio::sync::Mutex::new(Vec::<(Option<String>, Value)>::new()));
+        let seen_img_edits = Arc::new(tokio::sync::Mutex::new(Vec::<Value>::new()));
+
+        let chat_cap = seen_chat_reqs.clone();
+        let gen_cap = seen_img_gens.clone();
+        let edit_cap = seen_img_edits.clone();
+
+        let upstream = Router::new()
+            .route(
+                "/v1/responses",
+                post(move |headers: HeaderMap, Json(body): Json<Value>| {
+                    let chat_cap = chat_cap.clone();
+                    async move {
+                        let auth = headers
+                            .get("authorization")
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_string);
+                        let token_auth = headers
+                            .get("x-xai-token-auth")
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_string);
+                        let client_ver = headers
+                            .get("x-grok-client-version")
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_string);
+                        let client_id = headers
+                            .get("x-grok-client-identifier")
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_string);
+                        let conv_id = headers
+                            .get("x-grok-conv-id")
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_string);
+                        let auth_val = auth.clone();
+                        chat_cap.lock().await.push((
+                            auth,
+                            token_auth,
+                            client_ver,
+                            client_id,
+                            conv_id,
+                            body,
+                        ));
+                        if auth_val.as_deref() == Some("Bearer tok_bad") {
+                            return (
+                                StatusCode::UNAUTHORIZED,
+                                Json(json!({"error":{"message":"invalid token"}})),
+                            )
+                                .into_response();
+                        }
+                        let sse = concat!(
+                            "event: response.created\n",
+                            "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_g1\"}}\n\n",
+                            "event: response.output_text.delta\n",
+                            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Hello from Grok\"}\n\n",
+                            "event: response.completed\n",
+                            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_g1\",\"usage\":{\"input_tokens\":12,\"output_tokens\":4}}}\n\n",
+                            "data: [DONE]\n\n"
+                        );
+                        Response::builder()
+                            .status(StatusCode::OK)
+                            .header("content-type", "text/event-stream")
+                            .body(Body::from(sse))
+                            .unwrap()
+                    }
+                }),
+            )
+            .route(
+                "/v1/images/generations",
+                post(move |headers: HeaderMap, Json(body): Json<Value>| {
+                    let gen_cap = gen_cap.clone();
+                    async move {
+                        let auth = headers
+                            .get("authorization")
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_string);
+                        gen_cap.lock().await.push((auth.clone(), body));
+                        if auth.as_deref() == Some("Bearer tok_bad") {
+                            return (
+                                StatusCode::UNAUTHORIZED,
+                                Json(json!({"error":{"message":"expired"}})),
+                            )
+                                .into_response();
+                        }
+                        (
+                            StatusCode::OK,
+                            Json(json!({"data":[{"url":"https://img.x.ai/out.png"}]})),
+                        )
+                            .into_response()
+                    }
+                }),
+            )
+            .route(
+                "/v1/images/edits",
+                post(move |Json(body): Json<Value>| {
+                    let edit_cap = edit_cap.clone();
+                    async move {
+                        edit_cap.lock().await.push(body);
+                        (
+                            StatusCode::OK,
+                            Json(json!({"data":[{"b64_json":"grok_edited"}]})),
+                        )
+                            .into_response()
+                    }
+                }),
+            );
+
+        let up_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_base = format!("http://{}/v1", up_listener.local_addr().unwrap());
+        let up_handle = tokio::spawn(async move {
+            axum::serve(up_listener, upstream).await.unwrap();
+        });
+
+        let tmp_dir = std::env::temp_dir().join(format!("pivot-grok-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let db = Database::new(tmp_dir.join("test.db")).unwrap();
+
+        db.save_provider(&Provider {
+            id: "prov_grok".to_string(),
+            name: "Grok".to_string(),
+            protocol: "grok".to_string(),
+            base_url: up_base,
+            preset_id: Some("grok_subscription".to_string()),
+            auth_type: Some("subscription_pool".to_string()),
+            api_keys: vec![],
+            models: vec![
+                "grok-4.7".to_string(),
+                "grok-imagine-image-2.0".to_string(),
+            ],
+            default_model: None,
+            is_default: false,
+            enabled: true,
+            priority: 10,
+            weight: 1,
+            timeout_secs: 60,
+            latency_ms: None,
+            created_at: None,
+            updated_at: None,
+        })
+        .unwrap();
+
+        let future = chrono::Utc::now().timestamp() + 3600;
+        db.save_subscription_account(&crate::db::SubscriptionAccount {
+            id: "acc_grok_bad".to_string(),
+            provider_id: "prov_grok".to_string(),
+            account_type: "grok".to_string(),
+            email: Some("bad@x.ai".to_string()),
+            access_token: "tok_bad".to_string(),
+            refresh_token: None,
+            expires_at: future,
+            cooldown_until: 0,
+            enabled: true,
+            plan_type: Some("Super".to_string()),
+            supported_models: Some(vec!["grok-4.7".to_string()]),
+            auth_invalid: false,
+            created_at: "2026-01-01T00:00:00Z".to_string(),
+            updated_at: "2026-01-01T00:00:00Z".to_string(),
+        })
+        .unwrap();
+        db.save_subscription_account(&crate::db::SubscriptionAccount {
+            id: "acc_grok_good".to_string(),
+            provider_id: "prov_grok".to_string(),
+            account_type: "grok".to_string(),
+            email: Some("good@x.ai".to_string()),
+            access_token: "tok_good".to_string(),
+            refresh_token: None,
+            expires_at: future,
+            cooldown_until: 0,
+            enabled: true,
+            plan_type: Some("Super".to_string()),
+            supported_models: Some(vec!["grok-4.7".to_string()]),
+            auth_invalid: false,
+            created_at: "2026-01-02T00:00:00Z".to_string(),
+            updated_at: "2026-01-02T00:00:00Z".to_string(),
+        })
+        .unwrap();
+
+        let (gw_base, gw_handle) = spawn_test_gateway(db.clone()).await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        // 1. 对话非流式（验证 401 failover + 请求头 + 剥离顶层 reasoning_effort/stop）
+        let chat_resp = client
+            .post(format!("{}/v1/chat/completions", gw_base))
+            .json(&json!({
+                "model": "grok-4.7",
+                "reasoning_effort": "high",
+                "stop": ["END"],
+                "messages": [{ "role": "user", "content": "hi grok" }]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(chat_resp.status(), StatusCode::OK);
+        let chat_json: Value = chat_resp.json().await.unwrap();
+        assert_eq!(chat_json["choices"][0]["message"]["content"], "Hello from Grok");
+
+        {
+            let reqs = seen_chat_reqs.lock().await;
+            assert!(!reqs.is_empty());
+            let last = reqs.last().unwrap();
+            assert_eq!(last.0.as_deref(), Some("Bearer tok_good"));
+            assert_eq!(last.1.as_deref(), Some("xai-grok-cli"));
+            assert!(last.2.is_some());
+            assert_eq!(last.3.as_deref(), Some("grok-shell"));
+            assert!(last.4.is_some());
+            assert_eq!(last.5["model"], "grok-4.7");
+            assert_eq!(last.5["reasoning"]["effort"], "high");
+            assert!(last.5.get("reasoning_effort").is_none());
+            assert!(last.5.get("stop").is_none());
+        }
+
+        // 2. 生图端点（只剩 acc_grok_good 有效）
+        let gen_resp = client
+            .post(format!("{}/v1/images/generations", gw_base))
+            .json(&json!({
+                "model": "grok-imagine-image-2.0",
+                "prompt": "a cybernetic cat"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(gen_resp.status(), StatusCode::OK);
+        let gen_json: Value = gen_resp.json().await.unwrap();
+        assert_eq!(gen_json["data"][0]["url"], "https://img.x.ai/out.png");
+
+        // 3. 图片编辑端点（JSON image_url -> image.url 规范化 + multipart）
+        let edit_json_resp = client
+            .post(format!("{}/v1/images/edits", gw_base))
+            .json(&json!({
+                "model": "grok-imagine-image-2.0",
+                "prompt": "make it neon",
+                "image": { "image_url": "https://example.com/src.png" }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(edit_json_resp.status(), StatusCode::OK);
+
+        let boundary = "GrokMpBoundary789";
+        let fake_png = b"\x89PNG\r\n\x1a\nimg";
+        let mut mp = Vec::new();
+        mp.extend_from_slice(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\ngrok-imagine-image-2.0\r\n").as_bytes());
+        mp.extend_from_slice(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"prompt\"\r\n\r\nsketch style\r\n").as_bytes());
+        mp.extend_from_slice(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"image\"; filename=\"a.png\"\r\nContent-Type: image/png\r\n\r\n").as_bytes());
+        mp.extend_from_slice(fake_png);
+        mp.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+
+        let edit_mp_resp = client
+            .post(format!("{}/v1/images/edits", gw_base))
+            .header("content-type", format!("multipart/form-data; boundary={}", boundary))
+            .body(mp)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(edit_mp_resp.status(), StatusCode::OK);
+
+        let edits = seen_img_edits.lock().await;
+        assert_eq!(edits.len(), 2);
+        assert_eq!(edits[0]["image"]["url"], "https://example.com/src.png");
+        let expected_b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, fake_png);
+        assert_eq!(edits[1]["image"]["url"], format!("data:image/png;base64,{}", expected_b64));
+
         gw_handle.abort();
         up_handle.abort();
         let _ = std::fs::remove_dir_all(tmp_dir);

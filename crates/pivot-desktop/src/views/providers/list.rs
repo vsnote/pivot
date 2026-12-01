@@ -15,7 +15,9 @@ pub fn is_subscription_provider(p: &Provider) -> bool {
     p.auth_type.as_deref() == Some("subscription_pool")
         || p.preset_id.as_deref() == Some("antigravity")
         || p.preset_id.as_deref() == Some("chatgpt_subscription")
+        || p.preset_id.as_deref() == Some("grok_subscription")
         || p.protocol == "chatgpt"
+        || p.protocol == "grok"
 }
 
 pub fn clean_display_endpoint(base_url: &str) -> String {
@@ -183,8 +185,6 @@ pub fn render_provider_row(
     });
     let display_endpoint = clean_display_endpoint(&provider.base_url);
     let is_hovered = !is_floating_preview && app.hovered_provider_id.as_deref() == Some(p_id.as_str());
-    let copy_key = format!("prov_url_{}", p_id);
-    let is_copied = app.copied_id.as_deref() == Some(copy_key.as_str());
     let is_testing = app.testing_latencies.contains_key(&p_id);
     let latency_opt = app.latencies.get(&p_id).copied();
     let is_toggling = app.toggling_providers.contains_key(&p_id);
@@ -204,8 +204,6 @@ pub fn render_provider_row(
     let id_hover_enter = p_id.clone();
     let id_hover_leave = p_id.clone();
     let id_for_drag = p_id.clone();
-    let id_for_copy = p_id.clone();
-    let url_for_copy = provider.base_url.clone();
     let id_for_test = p_id.clone();
     let id_for_retest = p_id.clone();
     let id_for_toggle = p_id.clone();
@@ -419,7 +417,7 @@ pub fn render_provider_row(
                         }),
                 ),
         )
-        // 右侧操作区：Hover 幽灵复制 + 测速胶囊/Hover 幽灵闪电 + Monochrome NativeSwitch
+        // 右侧操作区：测速胶囊/Hover 幽灵闪电 + Monochrome NativeSwitch
         .child(
             div()
                 .flex()
@@ -429,36 +427,7 @@ pub fn render_provider_row(
                 .on_mouse_down(MouseButton::Left, |_, _, app| {
                     app.stop_propagation();
                 })
-                // 1. 非订阅且有 Base URL：仅在 Hover 或刚复制成功时显示单色幽灵复制按钮
-                .when(!is_sub && !provider.base_url.is_empty() && (is_hovered || is_copied), |el| {
-                    el.child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .size(px(24.0))
-                            .rounded(px(5.0))
-                            .cursor_pointer()
-                            .hover(move |s| s.bg(palette.muted))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.copy_to_clipboard(
-                                        format!("prov_url_{}", id_for_copy),
-                                        url_for_copy.clone(),
-                                        cx,
-                                    );
-                                }),
-                            )
-                            .child(if is_copied {
-                                lucide_icon(IconName::Check, 13.5, palette.emerald_text)
-                            } else {
-                                lucide_icon(IconName::Copy, 13.5, palette.muted_foreground)
-                            }),
-                    )
-                })
-                // 2. 启用态下的延迟测试药丸或 Hover 闪电幽灵按钮
+                // 1. 启用态下的延迟测试药丸或 Hover 闪电幽灵按钮
                 .when(is_enabled, |el| {
                     if is_testing {
                         el.child(

@@ -30,8 +30,8 @@ use crate::views::dashboard::{
 use crate::views::providers::list::render_provider_row;
 use crate::views::providers::{
     is_subscription_provider, render_provider_context_menu, render_provider_editor,
-    render_provider_list, AbandonAction, ProviderContextMenuState, ProviderEditorState,
-    PROVIDER_ROW_HEIGHT,
+    render_provider_list, AbandonAction, EditorTab, ModelAccountFilter, ProviderContextMenuState,
+    ProviderEditorState, PROVIDER_ROW_HEIGHT,
 };
 use crate::views::settings::{render_settings_view, SettingsBanner};
 use gpui_kit::assets::IconName;
@@ -1322,6 +1322,7 @@ impl PivotApp {
                     .find(|p| {
                         p.preset_id.as_deref() == Some(pr.id.as_str())
                             || (pr.id == "chatgpt_subscription" && p.protocol == "chatgpt")
+                            || (pr.id == "grok_subscription" && p.protocol == "grok")
                     })
                     .cloned()
                 {
@@ -1329,12 +1330,12 @@ impl PivotApp {
                     return;
                 }
             }
-            resolve_display_infos_for_models(
-                pr.default_models.iter(),
-                &mut self.model_display_infos,
-                false,
-            );
         }
+
+        let keyless_fetch_id = preset
+            .as_ref()
+            .filter(|pr| pivot_core::db::presets::preset_supports_keyless_model_fetch(&pr.id))
+            .map(|pr| pr.id.clone());
 
         let pools = self.saved_pools.clone();
         if let Some(mut ed) = self.editor.take() {
@@ -1346,6 +1347,10 @@ impl PivotApp {
             );
             self.editor = Some(ed);
             cx.notify();
+        }
+
+        if keyless_fetch_id.is_some() {
+            self.editor_fetch_models_internal(false, true, cx);
         }
     }
 
@@ -1362,12 +1367,33 @@ impl PivotApp {
             }
             if let Some(ed_mut) = self.editor.as_mut() {
                 ed_mut.choosing_preset = true;
+                ed_mut.fetch_seq = ed_mut.fetch_seq.wrapping_add(1);
+                ed_mut.fetching_models = false;
+                ed_mut.testing_endpoint = false;
                 ed_mut.error_msg = None;
             }
             cx.notify();
         } else {
             self.request_close_editor(cx);
         }
+    }
+
+    pub fn editor_reset_preset_base_url(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(mut ed) = self.editor.take() else {
+            return;
+        };
+        if let Some(ref pr) = ed.selected_preset {
+            let default_url = pr.base_url.clone();
+            ed.base_url_input
+                .update(cx, |s, cx| s.set_value(default_url, window, cx));
+            ed.endpoint_latency = None;
+            ed.endpoint_error = None;
+            ed.fetch_seq = ed.fetch_seq.wrapping_add(1);
+            ed.testing_endpoint = false;
+            ed.fetching_models = false;
+        }
+        self.editor = Some(ed);
+        cx.notify();
     }
 
     pub fn editor_change_protocol(
@@ -1382,12 +1408,15 @@ impl PivotApp {
         if ed.protocol != next_protocol {
             ed.protocol = next_protocol.clone();
             ed.protocol_picker_open = false;
+            ed.fetch_seq = ed.fetch_seq.wrapping_add(1);
+            ed.fetching_models = false;
+            ed.testing_endpoint = false;
             ed.selected_models.clear();
             ed.model_pool.clear();
             ed.upstream_models = None;
             ed.endpoint_latency = None;
             ed.endpoint_error = None;
-            ed.auth_type = if next_protocol == "chatgpt" {
+            ed.auth_type = if next_protocol == "chatgpt" || next_protocol == "grok" {
                 Some("subscription_pool".to_string())
             } else {
                 None
@@ -1398,6 +1427,7 @@ impl PivotApp {
                 "openrouter" => "https://openrouter.ai/api/v1",
                 "ollama" => "http://127.0.0.1:11434/v1",
                 "chatgpt" => "https://chatgpt.com/backend-api/codex",
+                "grok" => "https://cli-chat-proxy.grok.com/v1",
                 _ => "https://api.openai.com/v1",
             };
             ed.base_url_input
@@ -1452,6 +1482,43 @@ impl PivotApp {
         }
     }
 
+    fn apply_fetched_models_to_editor(
+        ed: &mut ProviderEditorState,
+        display_infos: &mut HashMap<String, pivot_core::model_catalog::ModelDisplayInfo>,
+        fetched: Vec<String>,
+        is_sub: bool,
+        auto_select_new: bool,
+    ) -> bool {
+        ed.upstream_models = Some(fetched.clone());
+
+        let (next_pool, newly_added) =
+            merge_upstream_model_pool(&ed.model_pool, &ed.selected_models, &fetched);
+        ed.model_pool = next_pool;
+
+        resolve_display_infos_for_models(
+            ed.model_pool.iter().chain(fetched.iter()),
+            display_infos,
+            true,
+        );
+        save_provider_pool(&ed.provider_id, &ed.model_pool);
+
+        if is_sub && !fetched.is_empty() {
+            if ed.selected_models.is_empty() {
+                ed.selected_models = fetched;
+                return true;
+            } else if auto_select_new && !newly_added.is_empty() {
+                let mut cur_selected: HashSet<String> = ed.selected_models.iter().cloned().collect();
+                for m in newly_added {
+                    if cur_selected.insert(m.clone()) {
+                        ed.selected_models.push(m);
+                    }
+                }
+                return true;
+            }
+        }
+        false
+    }
+
     pub fn editor_test_endpoint(&mut self, cx: &mut Context<Self>) {
         let Some(ed) = self.editor.as_mut() else {
             return;
@@ -1468,6 +1535,8 @@ impl PivotApp {
             cx.notify();
             return;
         }
+        let pid_check = ed.provider_id.clone();
+        let req_seq = ed.fetch_seq;
         let protocol = ed.protocol.clone();
         let first_key = ed.collect_api_keys(cx).into_iter().next();
         ed.testing_endpoint = true;
@@ -1475,23 +1544,28 @@ impl PivotApp {
         ed.endpoint_latency = None;
         cx.notify();
 
-        let state = self.core_state.clone();
         let handle = self.tokio_handle.clone();
 
         cx.spawn(async move |this, cx| {
             let res = handle
-                .spawn(async move {
-                    service::test_endpoint_latency(&state, protocol, base_url, first_key).await
-                })
+                .spawn(async move { service::probe_endpoint(protocol, base_url, first_key).await })
                 .await;
 
             let _ = this.update(cx, |app, cx| {
-                if let Some(ed) = app.editor.as_mut() {
+                let mut fetched_models_to_sync: Option<Vec<String>> = None;
+                if let Some(ed) = app
+                    .editor
+                    .as_mut()
+                    .filter(|e| e.provider_id == pid_check && e.fetch_seq == req_seq)
+                {
                     ed.testing_endpoint = false;
                     match res {
-                        Ok(Ok(ms)) => {
-                            ed.endpoint_latency = Some(ms);
+                        Ok(Ok(probe)) => {
+                            ed.endpoint_latency = Some(probe.latency_ms);
                             ed.endpoint_error = None;
+                            if let Some(models) = probe.models.filter(|m| !m.is_empty()) {
+                                fetched_models_to_sync = Some(models);
+                            }
                         }
                         Ok(Err(err)) => {
                             ed.endpoint_latency = None;
@@ -1502,18 +1576,38 @@ impl PivotApp {
                             ed.endpoint_error = Some(e.to_string());
                         }
                     }
-                    cx.notify();
                 }
+                if let Some(fetched) = fetched_models_to_sync {
+                    if let Some(mut ed) = app.editor.take() {
+                        if ed.provider_id == pid_check && ed.fetch_seq == req_seq {
+                            let is_sub = ed.is_subscription_mode();
+                            Self::apply_fetched_models_to_editor(
+                                &mut ed,
+                                &mut app.model_display_infos,
+                                fetched,
+                                is_sub,
+                                false,
+                            );
+                        }
+                        app.editor = Some(ed);
+                    }
+                }
+                cx.notify();
             });
         })
         .detach();
     }
 
     pub fn editor_fetch_models(&mut self, cx: &mut Context<Self>) {
-        self.editor_fetch_models_with_mode(false, cx);
+        self.editor_fetch_models_internal(false, false, cx);
     }
 
-    fn editor_fetch_models_with_mode(&mut self, auto_select_new: bool, cx: &mut Context<Self>) {
+    fn editor_fetch_models_internal(
+        &mut self,
+        auto_select_new: bool,
+        silent_error: bool,
+        cx: &mut Context<Self>,
+    ) {
         let Some(ed) = self.editor.as_mut() else {
             return;
         };
@@ -1523,17 +1617,20 @@ impl PivotApp {
 
         let is_sub = ed.is_subscription_mode();
         let provider_id = ed.provider_id.clone();
+        let req_seq = ed.fetch_seq;
         let protocol = ed.protocol.clone();
         let base_url = ed.base_url_input.read(cx).value().trim().to_string();
         let api_key = ed.collect_api_keys(cx).into_iter().next().unwrap_or_default();
 
         if !is_sub && base_url.is_empty() {
-            ed.error_msg = Some(
-                self.prefs
-                    .locale
-                    .pick("请先填写接口地址", "Please enter Base URL first")
-                    .to_string(),
-            );
+            if !silent_error {
+                ed.error_msg = Some(
+                    self.prefs
+                        .locale
+                        .pick("请先填写接口地址", "Please enter Base URL first")
+                        .to_string(),
+                );
+            }
             cx.notify();
             return;
         }
@@ -1567,7 +1664,13 @@ impl PivotApp {
             let _ = this.update(cx, |app, cx| {
                 let mut should_auto_save = false;
                 let mut updated_stat: Option<SubAccountStat> = None;
-                if let Some(ed) = app.editor.as_mut().filter(|e| e.provider_id == pid_check) {
+                let mut display_infos = std::mem::take(&mut app.model_display_infos);
+
+                if let Some(ed) = app
+                    .editor
+                    .as_mut()
+                    .filter(|e| e.provider_id == pid_check && e.fetch_seq == req_seq)
+                {
                     ed.fetching_models = false;
                     match res {
                         Ok((fetch_res, maybe_accounts)) => {
@@ -1577,55 +1680,30 @@ impl PivotApp {
                             }
                             match fetch_res {
                                 Ok(fetched) => {
-                                    ed.upstream_models = Some(fetched.clone());
-                                    // 合并入候选模型池并持久化，同时记录本次新增的池内模型
-                                    let mut seen: HashSet<String> =
-                                        ed.model_pool.iter().cloned().collect();
-                                    let mut newly_added: Vec<String> = Vec::new();
-                                    for m in &fetched {
-                                        let t = m.trim();
-                                        if !t.is_empty() && seen.insert(t.to_string()) {
-                                            let owned = t.to_string();
-                                            ed.model_pool.push(owned.clone());
-                                            newly_added.push(owned);
-                                        }
-                                    }
-                                    resolve_display_infos_for_models(
-                                        ed.model_pool.iter().chain(fetched.iter()),
-                                        &mut app.model_display_infos,
-                                        true,
+                                    should_auto_save = Self::apply_fetched_models_to_editor(
+                                        ed,
+                                        &mut display_infos,
+                                        fetched,
+                                        is_sub,
+                                        auto_select_new,
                                     );
-                                    save_provider_pool(&ed.provider_id, &ed.model_pool);
-
-                                    // 若订阅模式当前尚未选任何模型，自动默认选中全池；
-                                    // 若是由新增/导入更高阶订阅账号触发的同步，自动将新解锁模型并入已选列表
-                                    if is_sub && !fetched.is_empty() {
-                                        if ed.selected_models.is_empty() {
-                                            ed.selected_models = fetched;
-                                            should_auto_save = true;
-                                        } else if auto_select_new && !newly_added.is_empty() {
-                                            let mut selected_set: HashSet<String> =
-                                                ed.selected_models.iter().cloned().collect();
-                                            for m in newly_added {
-                                                if selected_set.insert(m.clone()) {
-                                                    ed.selected_models.push(m);
-                                                }
-                                            }
-                                            should_auto_save = true;
-                                        }
-                                    }
                                 }
                                 Err(err) => {
-                                    ed.error_msg = Some(err);
+                                    if !silent_error {
+                                        ed.error_msg = Some(err);
+                                    }
                                 }
                             }
                         }
                         Err(e) => {
-                            ed.error_msg = Some(e.to_string());
+                            if !silent_error {
+                                ed.error_msg = Some(e.to_string());
+                            }
                         }
                     }
                     cx.notify();
                 }
+                app.model_display_infos = display_infos;
 
                 if let Some(stat) = updated_stat {
                     app.sub_account_stats.insert(pid_check, stat);
@@ -1681,6 +1759,8 @@ impl PivotApp {
             if let Some(ref up) = ed.upstream_models {
                 let up_set: HashSet<&str> = up.iter().map(|s| s.as_str()).collect();
                 ed.selected_models.retain(|m| up_set.contains(m.as_str()));
+                ed.model_pool.retain(|m| up_set.contains(m.as_str()));
+                save_provider_pool(&ed.provider_id, &ed.model_pool);
                 ed.auto_saved = false;
                 cx.notify();
             }
@@ -1817,7 +1897,7 @@ impl PivotApp {
                     app.sub_account_stats.insert(provider_id.clone(), stat);
                 }
                 if trigger_sync {
-                    app.editor_fetch_models_with_mode(true, cx);
+                    app.editor_fetch_models_internal(true, false, cx);
                     app.editor_auto_save_subscription(cx);
                 }
             });
@@ -1826,6 +1906,14 @@ impl PivotApp {
     }
 
     pub fn editor_import_codex_account(&mut self, cx: &mut Context<Self>) {
+        self.editor_import_local_account("chatgpt", cx);
+    }
+
+    pub fn editor_import_grok_account(&mut self, cx: &mut Context<Self>) {
+        self.editor_import_local_account("grok", cx);
+    }
+
+    fn editor_import_local_account(&mut self, kind: &'static str, cx: &mut Context<Self>) {
         let Some(ed) = self.editor.as_mut() else {
             return;
         };
@@ -1844,8 +1932,11 @@ impl PivotApp {
         cx.spawn(async move |this, cx| {
             let res = handle
                 .spawn(async move {
-                    let imp_res =
-                        service::import_codex_subscription_account(&state, pid_clone.clone()).await;
+                    let imp_res = if kind == "grok" {
+                        service::import_grok_subscription_account(&state, pid_clone.clone()).await
+                    } else {
+                        service::import_codex_subscription_account(&state, pid_clone.clone()).await
+                    };
                     let accounts = service::get_subscription_accounts(&state, pid_clone)
                         .unwrap_or_default();
                     (imp_res, accounts)
@@ -1876,7 +1967,7 @@ impl PivotApp {
                     app.sub_account_stats.insert(provider_id.clone(), stat);
                 }
                 if trigger_sync {
-                    app.editor_fetch_models_with_mode(true, cx);
+                    app.editor_fetch_models_internal(true, false, cx);
                     app.editor_auto_save_subscription(cx);
                 }
             });
@@ -1952,6 +2043,10 @@ impl PivotApp {
         ed.sub_quotas.remove(&account_id);
         if ed.expanded_quota_account_id.as_deref() == Some(account_id.as_str()) {
             ed.expanded_quota_account_id = None;
+        }
+        if ed.model_account_filter == ModelAccountFilter::Account(account_id) {
+            ed.model_account_filter = ModelAccountFilter::AllAccounts;
+            ed.account_filter_picker_open = false;
         }
         let stat = compute_sub_stat(&ed.sub_accounts);
         self.sub_account_stats.insert(pid, stat);
@@ -2112,6 +2207,12 @@ impl PivotApp {
             Ok(p) => p,
             Err(msg) => {
                 if let Some(ed) = self.editor.as_mut() {
+                    let missing_models_err = ed.selected_models.is_empty()
+                        && (!ed.is_subscription_mode() || !ed.sub_accounts.is_empty())
+                        && (msg.contains("模型") || msg.contains("model"));
+                    if missing_models_err && ed.active_tab == EditorTab::Config {
+                        ed.active_tab = EditorTab::Models;
+                    }
                     ed.error_msg = Some(msg);
                     cx.notify();
                 }
@@ -3181,6 +3282,10 @@ impl Render for PivotApp {
                     .map(|p| (p, d.pointer_y))
             });
 
+        let is_editor_active = active_tab == ActiveTab::Providers
+            && self.is_provider_editor_open
+            && self.editor.is_some();
+
         let main_body: AnyElement = match active_tab {
             ActiveTab::Providers => {
                 if self.is_provider_editor_open {
@@ -3284,8 +3389,31 @@ impl Render for PivotApp {
                         ),
                 )
             })
-            // 3. 主滚动视图区（无滚动条轨道、保留原生触控板/滚轮惯性滚动；宽窗自动居中 max-w 680px）
-            .child(
+            // 3. 主内容区：服务商编辑页独占全高单滚动壳层；其余页面使用外层主滚动视图
+            .child(if is_editor_active {
+                div()
+                    .id("pivot_editor_shell")
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .px(px(16.0))
+                    .pt(px(10.0))
+                    .pb(px(12.0))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .max_w(px(680.0))
+                            .flex()
+                            .flex_col()
+                            .child(main_body),
+                    )
+                    .into_any_element()
+            } else {
                 div()
                     .id("pivot_main_scroll")
                     .flex_1()
@@ -3297,8 +3425,9 @@ impl Render for PivotApp {
                     .flex()
                     .flex_col()
                     .items_center()
-                    .child(div().w_full().max_w(px(680.0)).child(main_body)),
-            )
+                    .child(div().w_full().max_w(px(680.0)).child(main_body))
+                    .into_any_element()
+            })
             // 4. 服务商拖拽跟随浮动预览卡
             .when_some(drag_preview_data, |el, (prov, pointer_y)| {
                 let top_y = (pointer_y - PROVIDER_ROW_HEIGHT * 0.5).max(52.0);
@@ -3328,5 +3457,74 @@ impl Render for PivotApp {
             .when_some(conflict_el, |el, modal| el.child(modal))
             // 8. 最高优先级通用二次确认对话框
             .when_some(confirm_el, |el, dlg| el.child(dlg))
+    }
+}
+
+/// 按上游返回顺序重建候选模型池，已勾选且仍在上游的模型保持原位（绝不置顶），
+/// 仅将“已勾选但上游未见/手动添加”的模型追加到末尾，并清理未勾选的过时模型。
+pub(crate) fn merge_upstream_model_pool(
+    prev_pool: &[String],
+    selected_models: &[String],
+    fetched: &[String],
+) -> (Vec<String>, Vec<String>) {
+    let prev_pool_set: HashSet<&str> = prev_pool.iter().map(|s| s.as_str()).collect();
+    let selected_set: HashSet<&str> = selected_models.iter().map(|s| s.as_str()).collect();
+    let mut next_pool = Vec::new();
+    let mut next_seen = HashSet::new();
+    let mut newly_added = Vec::new();
+
+    for m in fetched {
+        let t = m.trim();
+        if !t.is_empty() {
+            let owned = t.to_string();
+            if !prev_pool_set.contains(t) {
+                newly_added.push(owned.clone());
+            }
+            if next_seen.insert(owned.clone()) {
+                next_pool.push(owned);
+            }
+        }
+    }
+
+    for m in prev_pool.iter().chain(selected_models.iter()) {
+        let t = m.trim();
+        if !t.is_empty() && selected_set.contains(t) && next_seen.insert(t.to_string()) {
+            next_pool.push(t.to_string());
+        }
+    }
+
+    (next_pool, newly_added)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::merge_upstream_model_pool;
+
+    #[test]
+    fn merge_upstream_model_pool_preserves_upstream_order_without_pinning_selected() {
+        let prev_pool = vec![
+            "alpha".to_string(),
+            "stale-unselected".to_string(),
+            "beta".to_string(),
+            "manual-selected".to_string(),
+            "gamma".to_string(),
+        ];
+        let selected = vec!["beta".to_string(), "manual-selected".to_string()];
+        let fetched = vec![
+            "alpha".to_string(),
+            "beta".to_string(),
+            "gamma".to_string(),
+            "delta".to_string(),
+        ];
+
+        let (next_pool, newly_added) =
+            merge_upstream_model_pool(&prev_pool, &selected, &fetched);
+
+        // beta 保持在 alpha 与 gamma 之间，不置顶；manual-selected 排在末尾；stale-unselected 被清理
+        assert_eq!(
+            next_pool,
+            vec!["alpha", "beta", "gamma", "delta", "manual-selected"]
+        );
+        assert_eq!(newly_added, vec!["delta"]);
     }
 }
