@@ -1233,11 +1233,7 @@ fn render_builtin_preset_tile(
                         .child(clean_name),
                 ),
         )
-        .when(is_sub, |el| {
-            let badge_text = match existing_sub_count {
-                Some(n) if n > 0 => format!("{}·{}", locale.pick("已连", "On"), n),
-                _ => locale.pick("订阅", "Sub").to_string(),
-            };
+        .when_some(existing_sub_count.filter(|&n| n > 0), |el, n| {
             el.child(
                 div()
                     .flex_shrink_0()
@@ -1250,7 +1246,7 @@ fn render_builtin_preset_tile(
                     .text_size(px(9.5))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(palette.sub_badge_text)
-                    .child(badge_text),
+                    .child(format!("{}·{}", locale.pick("已连", "On"), n)),
             )
         })
 }
