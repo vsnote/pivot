@@ -127,10 +127,6 @@ pub fn render_provider_context_menu(
         .and_then(|acc| menu.quotas.get(&acc.id))
         .cloned();
 
-    let is_testing = app.testing_latencies.contains_key(&provider.id);
-    let latency_ms = app.latencies.get(&provider.id).copied();
-
-    let prov_id_for_test = provider.id.clone();
     let prov_for_edit = provider.clone();
     let prov_for_del = provider.clone();
     let prov_id_for_refresh = provider.id.clone();
@@ -691,65 +687,6 @@ pub fn render_provider_context_menu(
                 .flex()
                 .flex_col()
                 .gap(px(1.5))
-                // 测试端点延迟
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .px(px(9.0))
-                        .py(px(5.0))
-                        .rounded(px(5.0))
-                        .when(!provider.enabled || is_testing, |el| el.opacity(0.4))
-                        .cursor(if provider.enabled && !is_testing {
-                            CursorStyle::PointingHand
-                        } else {
-                            CursorStyle::Arrow
-                        })
-                        .hover(move |s| {
-                            if provider.enabled && !is_testing {
-                                s.bg(palette.accent)
-                            } else {
-                                s
-                            }
-                        })
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, _, cx| {
-                                if provider.enabled && !is_testing {
-                                    this.test_provider_latency(prov_id_for_test.clone(), cx);
-                                    this.context_menu = None;
-                                    cx.notify();
-                                }
-                            }),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(7.5))
-                                .text_size(px(11.5))
-                                .text_color(palette.foreground)
-                                .child(lucide_icon(
-                                    IconName::Zap,
-                                    13.0,
-                                    palette.muted_foreground,
-                                ))
-                                .child(if is_testing {
-                                    locale.pick("正在测试延迟…", "Testing latency…")
-                                } else {
-                                    locale.pick("测试延迟", "Test Latency")
-                                }),
-                        )
-                        .when_some(latency_ms.filter(|&ms| ms > 0), |el, ms| {
-                            el.child(
-                                div()
-                                    .text_size(px(10.0))
-                                    .text_color(palette.subtext)
-                                    .child(format!("{}ms", ms)),
-                            )
-                        }),
-                )
                 // 编辑服务商配置
                 .child(
                     div()

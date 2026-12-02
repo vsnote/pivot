@@ -139,8 +139,6 @@ pub struct PivotApp {
     pub hovered_provider_id: Option<String>,
     pub copied_id: Option<String>,
     pub copy_seq: u64,
-    pub latencies: HashMap<String, i64>,
-    pub testing_latencies: HashMap<String, bool>,
     pub toggling_providers: HashMap<String, bool>,
     pub provider_drag: Option<ProviderDragState>,
     pub context_menu: Option<ProviderContextMenuState>,
@@ -276,8 +274,6 @@ impl PivotApp {
             hovered_provider_id: None,
             copied_id: None,
             copy_seq: 0,
-            latencies: HashMap::new(),
-            testing_latencies: HashMap::new(),
             toggling_providers: HashMap::new(),
             provider_drag: None,
             context_menu: None,
@@ -837,9 +833,6 @@ impl PivotApp {
             self.editor = None;
         }
 
-        if self.active_tab == ActiveTab::Providers && tab != ActiveTab::Providers {
-            self.latencies.clear();
-        }
         if self.active_tab == ActiveTab::Settings
             && tab != ActiveTab::Settings
             && matches!(self.update_state, UpdateCheckState::UpToDate)
@@ -1012,57 +1005,6 @@ impl PivotApp {
                     app.global_error = Some(err);
                 }
                 app.refresh_providers_only(cx);
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    pub fn test_provider_latency(&mut self, id: String, cx: &mut Context<Self>) {
-        if self.testing_latencies.contains_key(&id) {
-            return;
-        }
-        self.testing_latencies.insert(id.clone(), true);
-        cx.notify();
-
-        let state = self.core_state.clone();
-        let handle = self.tokio_handle.clone();
-        let target_id = id.clone();
-
-        cx.spawn(async move |this, cx| {
-            let res = handle
-                .spawn(async move {
-                    let lat = service::test_provider_latency(&state, target_id.clone()).await;
-                    let sub_stat = service::get_subscription_accounts(&state, target_id)
-                        .ok()
-                        .map(|v| compute_sub_stat(&v));
-                    (lat, sub_stat)
-                })
-                .await;
-
-            let _ = this.update(cx, |app, cx| {
-                app.testing_latencies.remove(&id);
-                match res {
-                    Ok((Ok(ms), sub_stat)) => {
-                        if let Some(st) = sub_stat {
-                            if app.sub_account_stats.contains_key(&id) {
-                                app.sub_account_stats.insert(id.clone(), st);
-                            }
-                        }
-                        app.latencies.insert(id, ms);
-                    }
-                    Ok((Err(_), sub_stat)) => {
-                        if let Some(st) = sub_stat {
-                            if app.sub_account_stats.contains_key(&id) {
-                                app.sub_account_stats.insert(id.clone(), st);
-                            }
-                        }
-                        app.latencies.insert(id, -1);
-                    }
-                    _ => {
-                        app.latencies.insert(id, -1);
-                    }
-                }
                 cx.notify();
             });
         })

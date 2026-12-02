@@ -185,8 +185,6 @@ pub fn render_provider_row(
     });
     let display_endpoint = clean_display_endpoint(&provider.base_url);
     let is_hovered = !is_floating_preview && app.hovered_provider_id.as_deref() == Some(p_id.as_str());
-    let is_testing = app.testing_latencies.contains_key(&p_id);
-    let latency_opt = app.latencies.get(&p_id).copied();
     let is_toggling = app.toggling_providers.contains_key(&p_id);
     let is_enabled = provider.enabled;
 
@@ -202,10 +200,7 @@ pub fn render_provider_row(
     let provider_for_click = provider.clone();
     let provider_for_ctx = provider.clone();
     let id_hover_enter = p_id.clone();
-    let id_hover_leave = p_id.clone();
     let id_for_drag = p_id.clone();
-    let id_for_test = p_id.clone();
-    let id_for_retest = p_id.clone();
     let id_for_toggle = p_id.clone();
 
     div()
@@ -417,7 +412,7 @@ pub fn render_provider_row(
                         }),
                 ),
         )
-        // 右侧操作区：测速胶囊/Hover 幽灵闪电 + Monochrome NativeSwitch
+        // 右侧操作区：Monochrome NativeSwitch
         .child(
             div()
                 .flex()
@@ -427,112 +422,7 @@ pub fn render_provider_row(
                 .on_mouse_down(MouseButton::Left, |_, _, app| {
                     app.stop_propagation();
                 })
-                // 1. 启用态下的延迟测试药丸或 Hover 闪电幽灵按钮
-                .when(is_enabled, |el| {
-                    if is_testing {
-                        el.child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(4.0))
-                                .px(px(6.0))
-                                .py(px(2.0))
-                                .rounded(px(4.0))
-                                .bg(palette.muted_subtle)
-                                .text_size(px(11.0))
-                                .text_color(palette.muted_foreground)
-                                .child(lucide_spinner(
-                                    format!("testing_spin_{}", id_hover_leave),
-                                    11.5,
-                                    palette.muted_foreground,
-                                ))
-                                .child(locale.pick("测速中", "Testing")),
-                        )
-                    } else if let Some(ms) = latency_opt {
-                        if ms > 0 {
-                            let (dot_c, text_c, bg_c) = if ms < 300 {
-                                (
-                                    rgb(0x10b981),
-                                    palette.emerald_text,
-                                    palette.emerald_soft_bg,
-                                )
-                            } else if ms < 1000 {
-                                (rgb(0xf59e0b), palette.amber_text, palette.amber_soft_bg)
-                            } else {
-                                (rgb(0xf97316), rgb(0xfb923c), rgba(0xf973161a))
-                            };
-                            el.child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(4.0))
-                                    .px(px(6.0))
-                                    .py(px(2.0))
-                                    .rounded(px(4.0))
-                                    .bg(bg_c)
-                                    .cursor_pointer()
-                                    .text_size(px(11.0))
-                                    .text_color(text_c)
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, _, _, cx| {
-                                            cx.stop_propagation();
-                                            this.test_provider_latency(id_for_retest.clone(), cx);
-                                        }),
-                                    )
-                                    .child(div().size(px(5.5)).rounded_full().bg(dot_c))
-                                    .child(format!("{}ms", ms)),
-                            )
-                        } else {
-                            // ms <= 0 (如 -1) 表示无法连接
-                            el.child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(4.0))
-                                    .px(px(6.0))
-                                    .py(px(2.0))
-                                    .rounded(px(4.0))
-                                    .bg(palette.rose_soft_bg)
-                                    .cursor_pointer()
-                                    .text_size(px(11.0))
-                                    .text_color(palette.rose_text)
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, _, _, cx| {
-                                            cx.stop_propagation();
-                                            this.test_provider_latency(id_for_retest.clone(), cx);
-                                        }),
-                                    )
-                                    .child(div().size(px(5.5)).rounded_full().bg(palette.rose_text))
-                                    .child(locale.pick("无法连接", "Unreachable")),
-                            )
-                        }
-                    } else if is_hovered {
-                        // 未测速时：仅在 Hover 时浮现单色线性闪电按钮，常态绝不占位！
-                        el.child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .size(px(24.0))
-                                .rounded(px(5.0))
-                                .cursor_pointer()
-                                .hover(move |s| s.bg(palette.muted))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        this.test_provider_latency(id_for_test.clone(), cx);
-                                    }),
-                                )
-                                .child(lucide_icon(IconName::Zap, 13.5, palette.muted_foreground)),
-                        )
-                    } else {
-                        el
-                    }
-                })
-                // 3. Monochrome 弹簧动画开关
+                // Monochrome 弹簧动画开关
                 .child(
                     NativeSwitch::new(
                         format!("prov_switch_{}", provider.id),
